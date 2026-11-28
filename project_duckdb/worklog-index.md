@@ -9,6 +9,12 @@ repeating it, and the design document wins in case of conflict.
 Numbering uses the local prefix DWL (DuckDB worklog) to avoid confusion with
 MySQL WL numbers.
 
+DWL#1 to DWL#8 are the POC. DWL#9 to DWL#23 (created 2026-11-28) are the
+work from POC to beta and to general availability, from the design
+document's "Production readiness", "SQL gaps by priority", "Phased plan"
+and "Open questions"; each says its target (Beta or GA), the target being
+a proposal to agree.
+
 | ID | Title | Status | Depends on |
 |---|---|---|---|
 | [DWL#1](DWL-01-build-integration.md) | Build integration of DuckDB, DuckLake and CRoaring | Implemented, verified | none |
@@ -16,9 +22,24 @@ MySQL WL numbers.
 | [DWL#3](DWL-03-secondary-load-unload.md) | Secondary tables: SECONDARY_LOAD and SECONDARY_UNLOAD | 3a implemented, under test; 3b (reattach, resync, adopt_history_from, structure check, confirmed discard, two-transaction load) implemented, verified on a throwaway instance; MTR `duckdb_plugin`, `history`, `foreign_keys`, `json_geometry` | DWL#2 |
 | [DWL#4](DWL-04-binlog-applier.md) | Change propagation: binlog applier | 4a verified; 4b implemented, under test; 4c-1 implemented, under test (gaps and repoint verified); 4c-2 implemented, under test; 4d (DDL refresh, compressed payloads) implemented, verified on a throwaway instance; MTR `applier`, `super_read_only`, `binlog_reset`, `ddl_wait`, `json_geometry` | DWL#3 |
 | [DWL#5](DWL-05-history-retention.md) | History retention: purge marker and archive marks | Implemented (fixed purge tag, counters, `duckdb_history_scope` and `DUCKDB_HISTORY_READER`), verified on a throwaway instance; MTR `history` | DWL#4 |
-| [DWL#6](DWL-06-query-offload.md) | Query offload through the external executor | 6a (single table, external executor, read your own writes) and 6b (expressions, PAD SPACE collations, TIMESTAMP constants) verified on the reference instance; 6c-1 (joins, semi/anti joins, derived tables, views, CTEs) and 6c-2 (UNION, INTERSECT, EXCEPT) verified on the reference instance; 6c-3 (subqueries) implemented, verified on a throwaway instance; types, DECIMAL overflow, LIKE, grouped CHAR, function review implemented, MTR tests; T1 parameters and variables, T2 DuckDB errors at the start of execution, JSON and spatial columns (2026-11-23); NOW() family, CAST / CONVERT, DATE_FORMAT, NOT EXISTS as anti join (2026-11-24), MTR tests; TPC-H 22 of 22 | DWL#3, DWL#4, DWL#5 |
+| [DWL#6](DWL-06-query-offload.md) | Query offload through the external executor | Done for the POC (2026-11-28); the remaining SQL coverage continues in DWL#9. 6a (single table, external executor, read your own writes) and 6b (expressions, PAD SPACE collations, TIMESTAMP constants) verified on the reference instance; 6c-1 (joins, semi/anti joins, derived tables, views, CTEs) and 6c-2 (UNION, INTERSECT, EXCEPT) verified on the reference instance; 6c-3 (subqueries) implemented, verified on a throwaway instance; types, DECIMAL overflow, LIKE, grouped CHAR, function review implemented, MTR tests; T1 parameters and variables, T2 DuckDB errors at the start of execution, JSON and spatial columns (2026-11-23); NOW() family, CAST / CONVERT, DATE_FORMAT, NOT EXISTS as anti join (2026-11-24), MTR tests; TPC-H 22 of 22 | DWL#3, DWL#4, DWL#5 |
 | [DWL#7](DWL-07-full-scope-guard.md) | FULL scope guard plugin | Implemented (duckdb_guard audit plugin), verified on a throwaway instance; MTR `guard` | DWL#6 |
-| [DWL#8](DWL-08-history-maintenance.md) | History maintenance: `duckdb_delete` and `duckdb_update` (binary-logged requests run by the applier) | Design, to review (2026-11-27) | DWL#4, DWL#5, DWL#6, DWL#7 |
+| [DWL#8](DWL-08-history-maintenance.md) | History maintenance: `duckdb_history_delete` and `duckdb_history_update` (loadable functions; local by default, replicated through the binary log on request) | Design agreed (2026-11-28), pending implementation, part of the POC | DWL#4, DWL#5, DWL#6, DWL#7 |
+| [DWL#9](DWL-09-sql-coverage-extension.md) | SQL coverage extension: window functions, `_ci` LIKE, TIMESTAMPDIFF / STR_TO_DATE, named time zones, ROLLUP, GROUP_CONCAT, CAST rest, ... | Planned — target Beta (high priority), GA (rest) | DWL#6 |
+| [DWL#10](DWL-10-crash-safety-consistency.md) | Crash safety and consistency check | Planned — target Beta (must-have) | DWL#3, DWL#4, DWL#8 |
+| [DWL#11](DWL-11-apply-throughput-ddl-refresh.md) | Apply throughput, lag targets and refresh after DDL (non-blocking, incremental) | Planned — target Beta (must-have) | DWL#4 |
+| [DWL#12](DWL-12-resource-governance.md) | Resource governance: per-query memory, short queries behind heavy ones, container-aware CPUs | Planned — target Beta (must-have) | DWL#2, DWL#6 |
+| [DWL#13](DWL-13-storage-space-lifecycle.md) | Storage space lifecycle: repository size, checkpoints, compaction | Planned — target Beta (must-have) | DWL#2, DWL#4, DWL#8 |
+| [DWL#14](DWL-14-backup-restore-provisioning.md) | Backup, restore and replica provisioning | Planned — target Beta (must-have) | DWL#2, DWL#4, DWL#5 |
+| [DWL#15](DWL-15-ci-quality-gates.md) | CI and quality gates: CI, sanitizers, differential testing, performance regression | Planned — target Beta | all |
+| [DWL#16](DWL-16-target-release-portability.md) | Target release and portability: Percona Server, upstream MySQL 9.7, 8.4 | Planned — target Beta (decision, MySQL 9.7), GA (8.4 if chosen) | DWL#1 |
+| [DWL#17](DWL-17-history-retention-completion.md) | History retention completion: partition archiving, history name, erasure | Planned — target GA | DWL#3, DWL#5, DWL#8 |
+| [DWL#18](DWL-18-table-type-coverage.md) | Table and type coverage: tables without primary key, VECTOR, DECIMAL above 38, partial JSON | Planned — target GA | DWL#3, DWL#4, DWL#6 |
+| [DWL#19](DWL-19-security-encryption.md) | Security: encryption at rest, encrypted binary logs, privilege review | Planned — target GA | DWL#2, DWL#4 |
+| [DWL#20](DWL-20-observability-completion.md) | Observability completion: refusal reasons aggregated, lag per table, repository size | Planned — target GA | DWL#4, DWL#6 |
+| [DWL#21](DWL-21-packaging.md) | Packaging: packages, container image, size, ICU | Planned — target GA | DWL#1, DWL#16 |
+| [DWL#22](DWL-22-upgrade-policy.md) | Upgrade policy: repository version, DuckDB upgrades, server upgrades | Planned — target GA | DWL#1, DWL#2 |
+| [DWL#23](DWL-23-operations-guide.md) | Operations guide: sizing, monitoring, runbooks | Planned — target GA | all |
 
 Done 2026-11-15/16: replica test (test plan section 18, with the guard and
 super_read_only fixes), `INFORMATION_SCHEMA.DUCKDB_TABLES` (the registry as a

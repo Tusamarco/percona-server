@@ -1,5 +1,9 @@
 # DWL#6: Query offload through the external executor
 
+**Closed for the POC (2026-11-28).** The SQL this worklog still refuses
+(window functions, ROLLUP, `_ci` LIKE, TIMESTAMPDIFF, GROUP_CONCAT, ...)
+continues in DWL#9, SQL coverage extension.
+
 Affects: Percona Server 9.7 — Status: steps 6a and 6b implemented, verified on the reference instance (6a 2026-11-12, 6b 2026-11-13); 6c-1, 6c-2 verified on the reference instance, 6c-3, 6d-1 and 6d-2 implemented, verified on a throwaway instance (2026-11-13); 6d-3 first release run done; types, DECIMAL overflow, LIKE, grouped CHAR and the function review implemented with MTR tests (2026-11-16/17); T1 parameters and variables, T2 DuckDB errors at the start of execution, JSON and spatial columns (2026-11-23); NOW() family, CAST / CONVERT, DATE_FORMAT, NOT EXISTS as anti join (2026-11-24), all with MTR tests; TPC-H 22 of 22 (since 2026-11-23)
 
 Steps (one at a time, tested by Marco before the next):

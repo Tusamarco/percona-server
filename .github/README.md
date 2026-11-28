@@ -105,7 +105,9 @@ The function-by-function version of both paths is in the
 | `SECONDARY_LOAD` / `UNLOAD`, detach and reattach, history copies (DWL-03) | done |
 | Binlog applier: DML, large transactions, DDL follow-up, compressed payloads (DWL-04) | done |
 | History retention, tagged purges, LIVE/FULL scope (DWL-05) | done |
-| Query offload: expressions, joins, subqueries, derived tables, views, CTEs, UNION / INTERSECT / EXCEPT, LIKE, collations, prepared statement parameters and variables, CAST / CONVERT, DATE_FORMAT, NOW() and the other clock functions (DWL-06) | in progress |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update` on archived rows, local or replicated, with undo (DWL-08) | pending (design agreed, part of the POC) |
+| From POC to beta and GA: SQL coverage, crash safety and consistency check, apply throughput, resource governance, storage space, backup, CI, target release; then history completion, types, security, observability, packaging, upgrades, operations guide (DWL-09 … DWL-23) | planned — [worklog index](/project_duckdb/worklog-index.md) |
+| Query offload: expressions, joins, subqueries, derived tables, views, CTEs, UNION / INTERSECT / EXCEPT, LIKE, collations, prepared statement parameters and variables, CAST / CONVERT, DATE_FORMAT, NOW() and the other clock functions (DWL-06) | done for the POC; the remaining SQL (window functions, ROLLUP, `_ci` LIKE, GROUP_CONCAT, ...) is [DWL-09](/project_duckdb/DWL-09-sql-coverage-extension.md) |
 | JSON and spatial columns (loaded; the column itself, IS NULL and COUNT offloaded) | done |
 | DuckDB errors at the start of execution (out of memory, temporary disk full): the query runs on InnoDB | done |
 | Performance work against AliSQL and MariaDB: native DuckDB storage (`repository.duckdb`), correlated subqueries as LATERAL, NOT EXISTS / EXISTS inside OR as anti / semi joins, fewer casts, CHAR compared without rtrim | done (2026-11-25/26) — see [Performance](#performance) |
@@ -124,7 +126,8 @@ Not yet supported:
 - Offload inside multi-statement transactions (`autocommit = 0`, `BEGIN`):
   MySQL never uses a secondary engine there.
 
-The full list is in [HOWTO § 12](/project_duckdb/HOWTO.md).
+The full list is in [HOWTO § 12](/project_duckdb/HOWTO.md); the plan to
+cover them is [DWL-09](/project_duckdb/DWL-09-sql-coverage-extension.md).
 
 ## Quick start
 
@@ -376,7 +379,7 @@ earlier measurements in [`project_duckdb/perf`](/project_duckdb/perf).
 | [Design](/project_duckdb/duckdb-secondary-engine-design.md) | Goals, architecture, decisions and risks |
 | [Tutorial](/project_duckdb/TUTORIAL.md) | A first session, step by step |
 | [HOWTO](/project_duckdb/HOWTO.md) | Reference: configuration, variables, status, limitations |
-| [Worklogs](/project_duckdb/worklog-index.md) | DWL-01 … DWL-07, the work item by item |
+| [Worklogs](/project_duckdb/worklog-index.md) | DWL-01 … DWL-08 (POC), DWL-09 … DWL-23 (beta and GA), the work item by item |
 | [Manual test plan](/project_duckdb/manual-test-plan.md) | Scenarios run by hand, with results |
 | [MTR suite](/storage/duckdb/mysql-test/duckdb) | Automated tests |
 | [TPC-H check](/project_duckdb/tpch/README.md) | Query-by-query status |

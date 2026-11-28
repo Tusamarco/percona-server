@@ -633,6 +633,31 @@ With history retention, DuckDB is no longer a disposable copy: it holds the only
 - Unload: discarding history (SECONDARY_UNLOAD of a history table, or removing a stale copy) requires `SET SESSION duckdb_unload_history_confirm = ON`, because it destroys data that exists nowhere else. Lake data is never deleted implicitly.
 - Binlog retention: if binlog files are purged before the applier has read them, the copy has a gap. The plugin cannot block binlog purge without core changes, so it detects the gap, names the affected tables and stops (`duckdb_apply_gap_action=STOP`) or continues at the first available binary log; the tables are reloaded and `duckdb_apply_start_position` restarts the applier.
 
+### History maintenance (DWL#8, pending, part of the POC)
+
+Archived rows can be changed only by the plugin: InnoDB does not have them.
+Design agreed 2026-11-28 (DWL-08):
+
+- Two loadable functions registered by the plugin, available as soon as
+  it is loaded, in every database: `SELECT duckdb_history_delete('DELETE
+  FROM db.t WHERE ...', force [, replicate])` and `duckdb_history_update`.
+- WHERE required (a constant WHERE counts as none); one table with a copy;
+  translated with MySQL's semantics by the offload translator.
+- `force = FALSE`: archived rows only, the copy stays identical to InnoDB;
+  `TRUE`: live rows too, the copy is marked `DIVERGED` (no offload) until
+  a reload.
+- Local by default: this server's copy only, not in the binary log, so the
+  DBA runs it server by server and can stop after the first.
+  `replicate = TRUE`: a plugin session writes the request to
+  `__duckdb.history_requests` (own GTID), and every server's applier
+  applies it at that position.
+- Undo: the deleted rows / old values are kept for
+  `duckdb_history_undo_retention_days` (default 7);
+  `duckdb_history_undo(<id>)` restores them on the server where the
+  request ran; each server's binlog applier deletes expired undo copies
+  when idle; `duckdb_history_undo_purge(<id>)` drops one at once.
+- Privilege `DUCKDB_HISTORY_ADMIN` plus DELETE / UPDATE on the table.
+
 ## Operations
 
 - Resource limits: `duckdb_memory_limit` and `duckdb_threads` are mandatory and dynamic.
@@ -697,6 +722,9 @@ Features:
 5. Reporting reads from DuckDB: offload through the external executor, SQL generated from the query block, single-table and join queries, LIVE and FULL scope, FULL guarded by `duckdb_guard`.
 
 Also in the POC: build integration (Build and source integration), all variables except encryption, startup sequence and location checks, `duckdb_enable`, status variables for lag and offload.
+
+6. History maintenance (pending, DWL#8): `duckdb_history_delete` /
+   `duckdb_history_update`, local by default or replicated, with undo.
 
 Out of the POC: encryption, `binlog_encryption`, DROP PARTITION as purge, the separate `orders_history` name, XtraBackup integration, compaction scheduling, write-and-read statements under FULL (rejected). Added to the POC during development: the freshness wait (`duckdb_offload_wait_applied`), DDL on loaded and history tables (refresh with archived rows kept), weight columns for every collation, the types YEAR / BIT / TIME / ENUM / SET, exact decimal division, `duckdb_offload_min_rows`, lake relocation, `INFORMATION_SCHEMA.DUCKDB_TABLES`, foreign keys.
 
@@ -905,7 +933,7 @@ reference instance; the SQL coverage tracker is updated).
 | 2b. Translation coverage and the TPC-H proof | See "Next steps" 1-3 | **in progress** (TPC-H check: 22 of 22 since 2026-11-23; HammerDB TPROC-H at scale factor 100 runs offloaded on the release build, 2026-11-24) | HammerDB TPROC-H runs with all 22 queries giving InnoDB's results, offloaded where translated; measured speedup at scale factor 1 and 10 |
 | 3. Propagation hardening | Crash tests, binlog gap detection (done), catch-up after duckdb_enable=FALSE (done: the applier resumes from the applied position), space reuse under continuous changes (2026-11-25: native storage, no DuckLake compaction or snapshot expiry), incremental refresh after DDL, batch tuning, freshness policy (read your own writes done), apply lag metrics | partly done | Copy stays consistent through crash tests; measured apply lag under write load; disk space stable under continuous changes |
 | 4. History retention complete | DROP PARTITION as archiving (tagged), DUCKDB_HISTORY_READER privilege (done), DDL on history tables (done), confirmed SECONDARY_UNLOAD (done), backup integration, encryption | partly done | Purged rows remain queryable in FULL scope; LIVE results identical to InnoDB; backup and restore preserve history |
-| 5. Production readiness | Target release (9.7 or 8.4), consistency check, resource governance, backup, observability, packaging, CI, upgrade policy, wider translation by real usage (see "Production readiness" and "SQL gaps by priority" below) | not started | Agreed workload runs on a staging environment within lag and memory targets; crash and consistency tests pass; lake size stable under continuous changes |
+| 5. Production readiness (DWL#9 to DWL#23) | Target release (9.7 or 8.4), consistency check, resource governance, backup, observability, packaging, CI, upgrade policy, wider translation by real usage (see "Production readiness" and "SQL gaps by priority" below) | not started | Agreed workload runs on a staging environment within lag and memory targets; crash and consistency tests pass; lake size stable under continuous changes |
 
 ### Next steps (proposed order, 2026-11-17, for Marco's review)
 
@@ -1099,6 +1127,14 @@ history)
       utf8mb3, cp1251 and `character_set_results = NULL` get InnoDB's bytes
       (MySQL converts both on the way out). MTR `client_charsets`.
 
+**T6. History maintenance** (added to the POC 2026-11-28)
+- [ ] `duckdb_history_delete` / `duckdb_history_update` (DWL#8): loadable
+      functions, WHERE required, MySQL semantics through the offload
+      translator, `force`, local by default or replicated through
+      `__duckdb.history_requests`, undo with expiry by the applier,
+      `DIVERGED` state, `DUCKDB_HISTORY_ADMIN`. Design agreed; open points
+      in DWL-08 (dry run, retention 0 per request).
+
 **Leftovers of the 2026-11-18 review**
 - [x] B1: the DECIMAL first run materializes the whole result. Decided
       2026-11-27 (Marco): kept as is. The query runs once (the materialized
@@ -1144,34 +1180,42 @@ What is needed besides SQL coverage before the feature can be used by
 customers. An untranslated query still gives InnoDB's result (slower); the
 items below are the ones that can lose data, disk or availability.
 
+Each item has its worklog since 2026-11-28 (worklog index): crash safety
+and consistency check DWL#10, apply lag and refresh after DDL DWL#11,
+resource governance DWL#12, disk space DWL#13, backup DWL#14, CI DWL#15,
+target release DWL#16, history completion DWL#17, table and type coverage
+DWL#18, security DWL#19, observability DWL#20, packaging DWL#21, upgrade
+policy DWL#22, operations guide DWL#23.
+
 Must-have before any customer use:
 
 | Item | What | Why | Status |
 |---|---|---|---|
-| Crash safety | Kill mysqld at every applier stage (mid batch, mid DuckDB commit, during a refresh after DDL, during SECONDARY_LOAD); compare the copy with InnoDB row by row after restart | The copy must never silently diverge | missing |
-| Consistency check | An operator command (checksum per table or per range, InnoDB vs DuckDB, at the applied position) | Proof for operators and support; detects divergence after incidents | missing |
-| Disk space | Lake file size under continuous updates and after dropped copies (since 2026-11-25 native storage: DuckDB reuses freed space at checkpoints, the file does not shrink; DuckLake snapshot expiry and compaction no longer apply) | A lake that keeps growing is the risk most likely to hit a user within weeks | to measure |
-| Apply lag under write load | Sustained OLTP load (sysbench or HammerDB TPROC-C) next to the analytics; batch tuning; decide on the deferred parallel prepare workers | Freshness target and capacity planning | missing |
-| Resource governance | Memory and thread limit per offloaded query, a cap on concurrent offloaded queries, DuckDB out-of-memory becomes an error or an InnoDB fallback, never a crash | DuckDB runs inside mysqld: a runaway query affects OLTP | partial (`duckdb_memory_limit`, `duckdb_threads`, `duckdb_max_concurrent_queries`, `duckdb_tmp_path`, KILL, `max_execution_time`); per-query memory limit missing |
-| Backup and restore | XtraBackup integration, or a documented procedure that keeps the lake, its applied position and the InnoDB backup consistent | For history tables the lake is the only copy of purged rows | missing |
-| Refresh after DDL | Incremental refresh (ALTER ADD / DROP COLUMN applied in place) or a refresh that does not stop the applier for other tables | Today DDL on a large table means minutes of lag for every table | missing |
-| Performance proof | HammerDB TPROC-H at scale factor 1 and 10 on the release build (next step 4) | The business case | planned |
+| Crash safety | Kill mysqld at every applier stage (mid batch, mid DuckDB commit, during a refresh after DDL, during SECONDARY_LOAD); compare the copy with InnoDB row by row after restart | The copy must never silently diverge | missing (DWL#10) |
+| Consistency check | An operator command (checksum per table or per range, InnoDB vs DuckDB, at the applied position) | Proof for operators and support; detects divergence after incidents | missing (DWL#10) |
+| Disk space | Lake file size under continuous updates and after dropped copies (since 2026-11-25 native storage: DuckDB reuses freed space at checkpoints, the file does not shrink; DuckLake snapshot expiry and compaction no longer apply) | A lake that keeps growing is the risk most likely to hit a user within weeks | to measure (DWL#13) |
+| Apply lag under write load | Sustained OLTP load (sysbench or HammerDB TPROC-C) next to the analytics; batch tuning; decide on the deferred parallel prepare workers | Freshness target and capacity planning | missing (DWL#11) |
+| Resource governance | Memory and thread limit per offloaded query, a cap on concurrent offloaded queries, DuckDB out-of-memory becomes an error or an InnoDB fallback, never a crash | DuckDB runs inside mysqld: a runaway query affects OLTP | partial (`duckdb_memory_limit`, `duckdb_threads`, `duckdb_max_concurrent_queries`, `duckdb_tmp_path`, KILL, `max_execution_time`); per-query memory limit missing (DWL#12) |
+| Backup and restore | XtraBackup integration, or a documented procedure that keeps the lake, its applied position and the InnoDB backup consistent | For history tables the lake is the only copy of purged rows | missing (DWL#14) |
+| Refresh after DDL | Incremental refresh (ALTER ADD / DROP COLUMN applied in place) or a refresh that does not stop the applier for other tables | Today DDL on a large table means minutes of lag for every table | missing (DWL#11) |
+| Performance proof | HammerDB TPROC-H at scale factor 1 and 10 on the release build (next step 4) | The business case | done: HammerDB TPROC-H at scale factor 100, 1-16 VUsers, against AliSQL and MariaDB (2026-11-26/28; README, Performance) |
 
 Needed for general availability:
 
 | Item | What | Status |
 |---|---|---|
-| Observability | Apply lag per table, refusal reasons aggregated (not only the last), lake size | partial: lag in seconds and bytes, state code, memory and spill, offloaded query time (status variables), Performance Schema stages with progress, PMM / Grafana dashboard and custom queries (`monitoring/`, 2026-11-20) |
-| Packaging | One tarball; plugin size (about 1.5 GB with debug info, stripped release); ICU symbol clash between the server (ICU 77) and DuckDB's icu extension (hidden visibility, to test) | missing |
-| Security and compliance | Encryption (designed, keyring component), erasure requests against history copies (a purge keeps the personal data), privileges reviewed | designed |
-| Upgrade policy | DuckDB version upgrades and the storage format of the lake file (the one-time DuckLake migration exists since 2026-11-25) | missing |
-| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 44 tests; 42 unit tests) |
-| Documentation | Operations guide (sizing, monitoring, failure scenarios), beyond HOWTO and TUTORIAL | partial |
+| Observability | Apply lag per table, refusal reasons aggregated (not only the last), lake size | partial: lag in seconds and bytes, state code, memory and spill, offloaded query time (status variables), Performance Schema stages with progress, PMM / Grafana dashboard and custom queries (`monitoring/`, 2026-11-20) (DWL#20) |
+| Packaging | One tarball; plugin size (about 1.5 GB with debug info, stripped release); ICU symbol clash between the server (ICU 77) and DuckDB's icu extension (hidden visibility, to test) | missing (DWL#21) |
+| Security and compliance | Encryption (designed, keyring component), erasure requests against history copies (a purge keeps the personal data), privileges reviewed | designed (DWL#19, DWL#17) |
+| Upgrade policy | DuckDB version upgrades and the storage format of the lake file (the one-time DuckLake migration exists since 2026-11-25) | missing (DWL#22) |
+| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 46 tests; 42 unit tests) (DWL#15) |
+| Documentation | Operations guide (sizing, monitoring, failure scenarios), beyond HOWTO and TUTORIAL | partial (DWL#23) |
 
 ### SQL gaps by priority
 
 From the SQL coverage tracker; "common" means the gap appears in typical
 reporting and BI queries. Each one today sends the query to InnoDB.
+The work on them is DWL#9, SQL coverage extension (2026-11-28).
 
 | Priority | Gap | Why | Effort |
 |---|---|---|---|

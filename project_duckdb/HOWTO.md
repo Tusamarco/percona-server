@@ -1358,6 +1358,9 @@ such a CHAR value then misses them).
   the copy is refreshed and the partition's rows are gone. Purge the
   partition first (`DELETE ... PARTITION (p)` in a tagged transaction), then
   drop it (TUTORIAL.md section 8).
+- Archived rows cannot be changed or removed yet (only by unloading the
+  whole history copy). `duckdb_history_delete` / `duckdb_history_update`
+  are designed and pending (DWL-08).
 - The lake file does not shrink by itself: DuckDB reuses the space of
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
