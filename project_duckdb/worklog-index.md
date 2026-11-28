@@ -60,9 +60,13 @@ document "Storage"). DuckLake compaction and snapshot expiry no longer apply.
 Done 2026-11-25/26 (DWL-06, "Performance review against AliSQL and
 MariaDB"): correlated subqueries as LATERAL, EXISTS / IN / NOT EXISTS inside
 OR, fewer DECIMAL casts, CHAR without rtrim(), constant SUBSTRING; the file
-renamed `repository.duckdb`. HammerDB TPROC-H SF100: within 1.04x of
-AliSQL's total at 1-8 VUsers, ahead of MariaDB, the only engine completing
-16 VUsers (`.github/README.md`, Performance). MTR suite: 44 tests; unit tests: 42.
+renamed `repository.duckdb`. HammerDB TPROC-H SF100 (2026-11-28, AliSQL and MariaDB rerun): within 1.08x of AliSQL's total at 1-8 VUsers and ahead of MariaDB; at 16 VUsers 1.13x AliSQL's and 1.01x MariaDB's total (all three engines completed) (`.github/README.md`, Performance). MTR suite: 44 tests; unit tests: 42.
+
+Done 2026-11-27: `duckdb_max_concurrent_queries` (query slots; a killed
+query is never retried on InnoDB), `duckdb_tmp_path`, leftover spill files
+removed at startup, `tpch/tpch_spill_check.sh`, PMM dashboard row
+"Offloaded queries now"; DWL#8 design note (history maintenance). MTR
+suite: 46 tests; unit tests: 42.
 
 Development order follows the table. DWL#6 must not be enabled before DWL#4:
 without the applier, DML on InnoDB does not reach DuckDB and offloaded queries

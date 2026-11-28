@@ -62,7 +62,9 @@ InnoDB commit:
 
 ```mermaid
 flowchart LR
-    C[COMMIT] --> BL[binary log +<br/>InnoDB commit]
+    W[INSERT / UPDATE / DELETE] --> GD[Guard: refused if the binary log<br/>would not carry it in full]
+    GD --> C[COMMIT]
+    C --> BL[binary log +<br/>InnoDB commit]
     BL -->|after_commit hook| RD[Plugin reader thread<br/>reads the binary log]
     RD --> DC[Decode rows<br/>UTF-8 text + collation weights]
     DC --> CL[Collapse per primary key<br/>tagged purges = archive marks]
@@ -70,6 +72,7 @@ flowchart LR
     BT -->|one DuckDB commit| DL[(DuckDB repository.duckdb)]
     RD -->|DDL on a loaded table| RF[Rename or refresh the copy]
     RF --> DL
+    RD -->|change it cannot apply exactly| SC[Copy marked stale,<br/>applier goes on]
 ```
 
 **A query** goes to DuckDB only when it is expensive enough and every part
@@ -82,7 +85,9 @@ flowchart LR
     OPT -->|expensive, loaded tables| TR[Plugin: translate to DuckDB SQL<br/>exactly, or refuse with a reason]
     TR -->|refused| INNO
     TR --> FR[Wait for the session's<br/>last commit]
-    FR --> ST[Start in DuckDB,<br/>fetch the first chunk]
+    FR --> SL[Wait for a query slot<br/>duckdb_max_concurrent_queries]
+    SL -->|killed| KL[Interrupted error,<br/>never retried on InnoDB]
+    SL --> ST[Start in DuckDB,<br/>fetch the first chunk]
     ST -->|DuckDB error| INNO
     ST --> EX[Stream the rows back through<br/>MySQL's result path]
     EX --> CL[Client]
@@ -184,179 +189,185 @@ loading tables on a replica.
 ## Performance
 
 HammerDB TPROC-H at scale factor 100 (about 600 million LINEITEM rows),
-release build, 26 November 2026. duckdb_SE is this secondary engine; the
-AliSQL and MariaDB DuckDB engines ran the same HammerDB workload at the same
-scale factor. Each value is the mean query time in seconds over 3 runs (per
-run: the mean over its VUsers). Ratios are duckdb_SE's time divided by the
+release build, results of 28 November 2026. duckdb_SE is this secondary
+engine; the AliSQL and MariaDB DuckDB engines ran the same HammerDB
+workload at the same scale factor. Each value is the mean query time in
+seconds over 3 runs (per run: the mean over its VUsers). Ratios are duckdb_SE's time divided by the
 other engine's: below 1.00 duckdb_SE is faster.
 
 Sum of the query means per number of VUsers (seconds; lower is better, the
-lowest in bold; Q15 left out, see the notes), and on how many of the 21
-queries duckdb_SE is the fastest of the three:
+lowest in bold; Q15 left out, see the notes), on how many of the 21
+queries duckdb_SE is the fastest of the three, and on how many queries the
+standard deviation is above 10% of the mean (run-to-run variation):
 
-| VUsers | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB | duckdb_SE fastest on |
-|---|---|---|---|---|---|---|
-| 1 | 21.3 | **20.4** | 25.3 | 1.04 | 0.84 | 12 of 21 |
-| 2 | **36.2** | 38.2 | 43.1 | 0.95 | 0.84 | 13 of 21 |
-| 4 | 67.9 | **67.2** | 78.7 | 1.01 | 0.86 | 10 of 21 |
-| 8 | 128.9 | **125.1** | 152.2 | 1.03 | 0.85 | 5 of 21 |
-| 16 | **283.8** | failed | failed | — | — | all |
+| VUsers | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB | duckdb_SE fastest on | SD > 10% (duckdb_SE / AliSQL / MariaDB) |
+|---|---|---|---|---|---|---|---|
+| 1 | 21.7 | **20.6** | 25.7 | 1.06 | 0.85 | 12 of 21 | 0 / 1 / 2 |
+| 2 | **37.3** | 38.5 | 43.1 | 0.97 | 0.87 | 12 of 21 | 3 / 3 / 13 |
+| 4 | 69.1 | **67.7** | 75.9 | 1.02 | 0.91 | 8 of 21 | 13 / 8 / 17 |
+| 8 | 134.7 | **125.3** | 153.6 | 1.08 | 0.88 | 5 of 21 | 10 / 17 / 13 |
+| 16 | 279.7 | **246.5** | 275.9 | 1.13 | 1.01 | 6 of 21 | 19 / 15 / 11 |
 
 Notes:
-- **Pending verification of the AliSQL and MariaDB runs** (2026-11-26): with
-  `mysql_raise_query_error false`, HammerDB logs a query that failed as
-  completed in a few milliseconds. The AliSQL and MariaDB logs are being
-  checked for errors and their runs repeated with the corrected engine
-  detection; their numbers may change.
-- Q15 at 0.006 s on AliSQL and MariaDB is not a real execution at this
-  scale (it aggregates three months of LINEITEM twice); it is left out of
-  the sums, the ratios and the fastest-engine counts.
-- At 16 VUsers no AliSQL or MariaDB run completed; duckdb_SE completed
-  every run.
-- The three engines stop scaling at about 4 VUsers on this machine (CPU).
-  At 8 VUsers duckdb_SE's times varied less between runs than the other
-  two (most queries within 10%; AliSQL and MariaDB had many above 20%).
-- Slower than AliSQL at 1 VUser: Q16, Q10, Q20, Q22, Q3, Q13 (next to look
-  at).
+- Q15 has no valid time on AliSQL and MariaDB (not reported in their
+  results; in the earlier runs 0.006 s, a failed query): it is left out of
+  the sums, the ratios and the fastest-engine counts. duckdb_SE runs it
+  (0.43 s at 1 VUser).
+- All three engines completed every number of VUsers, 16 included.
+- Up to 8 VUsers duckdb_SE is within 1.08x of AliSQL's total and ahead of
+  MariaDB's; at 16 VUsers it is 1.13x AliSQL's total and level with
+  MariaDB's (1.01x).
+- At 16 VUsers, against the duckdb_SE run of 26 November (total 283.8 s,
+  now 279.7 s), the heavy queries got faster (Q13 35.4 s to 15.2 s, Q18
+  35.0 s to 18.0 s, Q21 32.7 s to 23.5 s, Q3 and Q5 about 25% less) and the
+  short ones slower (Q2 2.9 s to 8.0 s, Q11 2.9 s to 8.0 s, Q22 7.5 s to
+  13.2 s, Q1 and Q4 more than 2x), consistent with short queries waiting
+  behind heavy ones (the time of a query includes its wait). The run-to-run variation of
+  duckdb_SE is low up to 8 VUsers (at 8: 10 queries above 10%, AliSQL 17)
+  and higher at 16 (19 queries).
+- Slower than AliSQL at 1 VUser: Q16, Q10, Q20, Q22, Q3, Q13, Q9, Q7, Q18 (by
+  ratio, highest first).
 
-Per query and number of VUsers (seconds; the fastest of the three in bold):
+Per query and number of VUsers (seconds, mean; the fastest of the three in
+bold; the standard deviations are in the raw results):
 
 **1 VUser**
 
 | Query | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB |
 |---|---|---|---|---|---|
-| Q1 | **0.99** | 1.27 | 1.30 | 0.78 | 0.76 |
-| Q2 | **0.25** | 0.28 | 0.31 | 0.87 | 0.81 |
-| Q3 | 1.04 | **0.85** | 0.97 | 1.23 | 1.07 |
-| Q4 | **0.53** | 0.75 | 0.89 | 0.71 | 0.60 |
-| Q5 | **0.71** | 0.94 | 1.04 | 0.76 | 0.69 |
-| Q6 | **0.18** | 0.28 | 0.29 | 0.63 | 0.61 |
-| Q7 | 0.70 | **0.64** | 0.72 | 1.09 | 0.96 |
-| Q8 | **0.67** | 0.72 | 0.82 | 0.93 | 0.81 |
-| Q9 | 2.44 | **2.31** | 3.42 | 1.05 | 0.71 |
-| Q10 | 1.65 | **0.95** | 1.07 | 1.75 | 1.55 |
-| Q11 | **0.25** | 0.31 | 0.39 | 0.82 | 0.65 |
-| Q12 | **0.54** | 0.73 | 0.84 | 0.75 | 0.64 |
-| Q13 | 2.56 | **2.09** | 3.71 | 1.23 | 0.69 |
-| Q14 | **0.57** | 0.69 | 0.79 | 0.84 | 0.73 |
-| Q15 | 0.42 | 0.01 | 0.01 | — | — |
-| Q16 | 1.12 | **0.53** | 0.61 | 2.13 | 1.85 |
-| Q17 | **0.58** | 0.77 | 0.78 | 0.75 | 0.74 |
-| Q18 | 2.32 | **2.14** | 2.29 | 1.08 | 1.01 |
-| Q19 | **0.41** | 0.82 | 0.94 | 0.51 | 0.44 |
-| Q20 | 1.13 | **0.71** | 0.90 | 1.58 | 1.26 |
-| Q21 | **2.19** | 2.36 | 2.82 | 0.93 | 0.77 |
-| Q22 | 0.43 | **0.31** | 0.35 | 1.40 | 1.22 |
+| Q1 | **0.97** | 1.26 | 1.33 | 0.77 | 0.73 |
+| Q2 | **0.25** | 0.29 | 0.32 | 0.86 | 0.79 |
+| Q3 | 1.05 | **0.84** | 1.01 | 1.26 | 1.04 |
+| Q4 | **0.53** | 0.76 | 0.87 | 0.70 | 0.61 |
+| Q5 | **0.77** | 0.93 | 1.01 | 0.83 | 0.77 |
+| Q6 | **0.18** | 0.28 | 0.28 | 0.64 | 0.65 |
+| Q7 | 0.74 | **0.65** | 0.72 | 1.14 | 1.03 |
+| Q8 | **0.68** | 0.73 | 0.86 | 0.93 | 0.79 |
+| Q9 | 2.69 | **2.36** | 3.50 | 1.14 | 0.77 |
+| Q10 | 1.73 | **0.95** | 1.09 | 1.82 | 1.58 |
+| Q11 | **0.25** | 0.31 | 0.40 | 0.81 | 0.63 |
+| Q12 | **0.56** | 0.70 | 0.88 | 0.79 | 0.63 |
+| Q13 | 2.60 | **2.10** | 3.69 | 1.24 | 0.70 |
+| Q14 | **0.54** | 0.68 | 0.99 | 0.80 | 0.55 |
+| Q15 | 0.43 | n/a | n/a | — | — |
+| Q16 | 1.09 | **0.52** | 0.60 | 2.09 | 1.80 |
+| Q17 | **0.58** | 0.75 | 0.78 | 0.77 | 0.75 |
+| Q18 | 2.35 | **2.15** | 2.32 | 1.09 | 1.01 |
+| Q19 | **0.41** | 0.84 | 0.95 | 0.49 | 0.43 |
+| Q20 | 1.13 | **0.72** | 0.79 | 1.56 | 1.43 |
+| Q21 | **2.17** | 2.41 | 2.92 | 0.90 | 0.74 |
+| Q22 | 0.43 | **0.31** | 0.36 | 1.37 | 1.18 |
 
 **2 VUsers**
 
 | Query | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB |
 |---|---|---|---|---|---|
-| Q1 | **1.09** | 2.32 | 1.47 | 0.47 | 0.74 |
-| Q2 | 1.28 | **0.46** | 1.58 | 2.79 | 0.81 |
-| Q3 | **1.69** | 1.70 | 1.76 | 0.99 | 0.96 |
-| Q4 | **1.04** | 1.47 | 1.36 | 0.71 | 0.77 |
-| Q5 | **1.46** | 1.88 | 1.56 | 0.78 | 0.93 |
-| Q6 | 0.60 | 0.51 | **0.31** | 1.19 | 1.95 |
-| Q7 | 2.20 | **1.17** | 1.90 | 1.89 | 1.16 |
-| Q8 | 1.38 | **1.35** | 1.76 | 1.02 | 0.79 |
-| Q9 | **3.62** | 4.44 | 4.69 | 0.81 | 0.77 |
-| Q10 | 3.03 | **1.98** | 2.79 | 1.53 | 1.08 |
-| Q11 | **0.41** | 0.53 | 1.15 | 0.77 | 0.35 |
-| Q12 | **0.81** | 1.39 | 1.60 | 0.58 | 0.51 |
-| Q13 | **3.13** | 4.01 | 5.31 | 0.78 | 0.59 |
-| Q14 | **1.13** | 1.16 | 1.22 | 0.97 | 0.93 |
-| Q15 | 0.61 | 0.01 | 0.01 | — | — |
-| Q16 | 1.94 | **0.97** | 1.50 | 2.00 | 1.30 |
-| Q17 | **0.99** | 1.35 | 1.17 | 0.73 | 0.85 |
-| Q18 | **3.08** | 3.74 | 3.34 | 0.82 | 0.92 |
-| Q19 | **1.10** | 1.60 | 1.77 | 0.69 | 0.62 |
-| Q20 | 1.90 | **1.54** | **1.54** | 1.24 | 1.24 |
-| Q21 | **3.11** | 4.14 | 4.50 | 0.75 | 0.69 |
-| Q22 | 1.17 | **0.49** | 0.82 | 2.38 | 1.42 |
+| Q1 | **1.00** | 2.33 | 1.34 | 0.43 | 0.74 |
+| Q2 | 1.35 | **0.50** | 1.15 | 2.68 | 1.17 |
+| Q3 | 1.81 | **1.61** | 1.97 | 1.13 | 0.92 |
+| Q4 | **0.99** | 1.66 | 1.70 | 0.60 | 0.59 |
+| Q5 | **1.41** | 1.95 | 1.53 | 0.73 | 0.92 |
+| Q6 | 0.64 | 0.53 | **0.31** | 1.21 | 2.08 |
+| Q7 | 2.57 | **1.03** | 2.27 | 2.49 | 1.13 |
+| Q8 | **1.25** | 1.31 | 1.48 | 0.95 | 0.84 |
+| Q9 | **3.69** | 4.43 | 4.54 | 0.83 | 0.81 |
+| Q10 | 3.36 | **2.04** | 3.30 | 1.65 | 1.02 |
+| Q11 | **0.43** | 0.54 | 0.75 | 0.79 | 0.57 |
+| Q12 | **0.73** | 1.30 | 1.55 | 0.56 | 0.47 |
+| Q13 | **3.38** | 4.17 | 5.27 | 0.81 | 0.64 |
+| Q14 | 1.37 | **1.22** | 1.68 | 1.12 | 0.81 |
+| Q15 | 0.50 | n/a | n/a | — | — |
+| Q16 | 1.89 | **1.02** | 1.44 | 1.85 | 1.31 |
+| Q17 | **1.12** | 1.34 | 1.21 | 0.83 | 0.92 |
+| Q18 | **3.01** | 3.79 | 3.11 | 0.79 | 0.97 |
+| Q19 | **1.18** | 1.60 | 1.67 | 0.74 | 0.71 |
+| Q20 | 2.09 | 1.61 | **1.37** | 1.30 | 1.52 |
+| Q21 | **3.21** | 4.02 | 4.70 | 0.80 | 0.68 |
+| Q22 | 0.80 | **0.56** | 0.74 | 1.44 | 1.09 |
 
 **4 VUsers**
 
 | Query | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB |
 |---|---|---|---|---|---|
-| Q1 | **1.53** | 3.91 | 2.43 | 0.39 | 0.63 |
-| Q2 | 1.65 | **0.87** | 1.77 | 1.89 | 0.93 |
-| Q3 | 3.47 | **2.21** | 2.94 | 1.57 | 1.18 |
-| Q4 | **1.88** | 2.84 | 3.94 | 0.66 | 0.48 |
-| Q5 | **2.61** | 5.15 | 3.78 | 0.51 | 0.69 |
-| Q6 | **0.69** | 0.71 | 0.96 | 0.97 | 0.72 |
-| Q7 | 3.22 | **1.86** | 2.31 | 1.73 | 1.39 |
-| Q8 | 2.94 | **2.10** | 2.75 | 1.40 | 1.07 |
-| Q9 | **6.66** | 6.92 | 9.40 | 0.96 | 0.71 |
-| Q10 | 5.18 | **4.06** | 4.93 | 1.28 | 1.05 |
-| Q11 | 1.93 | **0.70** | 1.29 | 2.76 | 1.50 |
-| Q12 | **1.58** | 2.02 | 2.52 | 0.78 | 0.63 |
-| Q13 | **5.65** | 5.68 | 6.96 | 0.99 | 0.81 |
-| Q14 | 2.42 | **2.36** | 3.08 | 1.02 | 0.79 |
-| Q15 | 1.74 | 0.01 | 0.01 | — | — |
-| Q16 | 4.59 | **1.61** | 3.65 | 2.86 | 1.26 |
-| Q17 | 2.21 | **2.05** | 2.39 | 1.08 | 0.92 |
-| Q18 | **5.93** | 8.04 | 7.68 | 0.74 | 0.77 |
-| Q19 | **1.58** | 3.16 | 2.60 | 0.50 | 0.61 |
-| Q20 | 3.51 | **1.94** | 2.82 | 1.81 | 1.24 |
-| Q21 | **6.56** | 8.13 | 9.11 | 0.81 | 0.72 |
-| Q22 | 2.15 | **0.91** | 1.35 | 2.37 | 1.59 |
+| Q1 | **1.60** | 3.08 | 2.12 | 0.52 | 0.75 |
+| Q2 | 2.08 | **0.61** | 1.69 | 3.40 | 1.23 |
+| Q3 | 3.12 | **2.11** | 2.21 | 1.48 | 1.41 |
+| Q4 | **2.35** | 3.33 | 3.34 | 0.70 | 0.70 |
+| Q5 | **2.69** | 5.19 | 3.74 | 0.52 | 0.72 |
+| Q6 | 0.76 | **0.72** | 0.80 | 1.04 | 0.94 |
+| Q7 | 3.12 | **1.78** | 2.55 | 1.76 | 1.22 |
+| Q8 | **2.73** | 3.36 | 2.74 | 0.81 | 1.00 |
+| Q9 | **7.13** | 7.91 | 8.92 | 0.90 | 0.80 |
+| Q10 | 5.05 | **2.82** | 5.23 | 1.79 | 0.97 |
+| Q11 | 1.81 | **0.74** | 1.36 | 2.43 | 1.33 |
+| Q12 | 1.97 | **1.88** | 2.50 | 1.05 | 0.79 |
+| Q13 | 5.43 | **4.87** | 5.63 | 1.11 | 0.96 |
+| Q14 | 2.54 | **1.70** | 2.85 | 1.49 | 0.89 |
+| Q15 | 1.92 | n/a | n/a | — | — |
+| Q16 | 4.09 | **1.72** | 3.95 | 2.38 | 1.03 |
+| Q17 | 1.99 | **1.90** | 2.45 | 1.05 | 0.81 |
+| Q18 | **5.64** | 10.85 | 9.53 | 0.52 | 0.59 |
+| Q19 | **1.65** | 2.39 | 2.56 | 0.69 | 0.65 |
+| Q20 | 3.51 | **1.86** | 1.98 | 1.89 | 1.77 |
+| Q21 | **6.80** | 8.01 | 8.16 | 0.85 | 0.83 |
+| Q22 | 3.07 | **0.84** | 1.61 | 3.64 | 1.90 |
 
 **8 VUsers**
 
 | Query | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB |
 |---|---|---|---|---|---|
-| Q1 | **2.77** | 6.69 | 5.33 | 0.41 | 0.52 |
-| Q2 | 2.73 | **1.09** | 2.02 | 2.51 | 1.35 |
-| Q3 | 7.00 | **6.36** | 7.89 | 1.10 | 0.89 |
-| Q4 | 4.80 | **3.56** | 5.91 | 1.35 | 0.81 |
-| Q5 | 6.57 | **4.56** | 4.96 | 1.44 | 1.32 |
-| Q6 | 1.95 | **1.29** | 1.48 | 1.51 | 1.32 |
-| Q7 | 5.91 | **2.48** | 4.14 | 2.39 | 1.43 |
-| Q8 | 5.59 | 4.41 | **4.29** | 1.27 | 1.30 |
-| Q9 | 12.11 | **8.63** | 14.94 | 1.40 | 0.81 |
-| Q10 | 8.12 | **5.11** | 5.51 | 1.59 | 1.47 |
-| Q11 | 2.53 | **0.95** | 1.86 | 2.68 | 1.36 |
-| Q12 | 4.03 | 2.94 | **2.87** | 1.37 | 1.40 |
-| Q13 | **8.30** | 14.69 | 17.41 | 0.57 | 0.48 |
-| Q14 | 4.32 | **2.26** | 4.00 | 1.91 | 1.08 |
-| Q15 | 2.54 | 0.01 | 0.01 | — | — |
-| Q16 | 8.77 | **4.28** | 8.22 | 2.05 | 1.07 |
-| Q17 | 3.17 | **3.05** | 3.22 | 1.04 | 0.99 |
-| Q18 | **11.01** | 25.71 | 26.72 | 0.43 | 0.41 |
-| Q19 | **3.04** | 7.20 | 7.50 | 0.42 | 0.41 |
-| Q20 | 7.75 | **3.87** | 5.29 | 2.00 | 1.46 |
-| Q21 | **12.13** | 14.70 | 15.98 | 0.83 | 0.76 |
-| Q22 | 6.33 | **1.28** | 2.63 | 4.95 | 2.40 |
+| Q1 | **3.09** | 7.95 | 5.08 | 0.39 | 0.61 |
+| Q2 | 2.79 | **1.05** | 2.10 | 2.66 | 1.33 |
+| Q3 | 7.12 | **6.50** | 8.04 | 1.10 | 0.89 |
+| Q4 | 4.72 | **3.88** | 5.42 | 1.22 | 0.87 |
+| Q5 | 5.63 | 4.96 | **4.20** | 1.13 | 1.34 |
+| Q6 | 2.02 | **0.91** | 1.34 | 2.22 | 1.50 |
+| Q7 | 6.26 | **3.23** | 4.14 | 1.94 | 1.51 |
+| Q8 | 5.33 | **3.87** | 4.00 | 1.38 | 1.33 |
+| Q9 | 11.51 | **9.82** | 15.38 | 1.17 | 0.75 |
+| Q10 | 10.88 | 6.08 | **5.86** | 1.79 | 1.86 |
+| Q11 | 2.48 | **1.09** | 1.80 | 2.27 | 1.38 |
+| Q12 | 3.87 | **2.37** | 2.99 | 1.63 | 1.29 |
+| Q13 | **9.18** | 15.26 | 23.83 | 0.60 | 0.39 |
+| Q14 | 4.60 | **2.11** | 3.69 | 2.17 | 1.25 |
+| Q15 | 2.96 | n/a | n/a | — | — |
+| Q16 | 9.73 | **4.65** | 9.33 | 2.09 | 1.04 |
+| Q17 | 3.70 | 3.10 | **2.46** | 1.19 | 1.50 |
+| Q18 | **11.23** | 24.09 | 25.45 | 0.47 | 0.44 |
+| Q19 | **3.05** | 6.86 | 7.25 | 0.45 | 0.42 |
+| Q20 | 9.54 | **3.10** | 3.91 | 3.07 | 2.44 |
+| Q21 | **12.53** | 12.94 | 15.05 | 0.97 | 0.83 |
+| Q22 | 5.47 | **1.47** | 2.30 | 3.72 | 2.38 |
 
 **16 VUsers**
 
 | Query | duckdb_SE | AliSQL | MariaDB | duckdb_SE / AliSQL | duckdb_SE / MariaDB |
 |---|---|---|---|---|---|
-| Q1 | 4.37 | failed | failed | — | — |
-| Q2 | 2.89 | failed | failed | — | — |
-| Q3 | 16.48 | failed | failed | — | — |
-| Q4 | 5.92 | failed | failed | — | — |
-| Q5 | 15.75 | failed | failed | — | — |
-| Q6 | 3.27 | failed | failed | — | — |
-| Q7 | 10.41 | failed | failed | — | — |
-| Q8 | 8.17 | failed | failed | — | — |
-| Q9 | 23.87 | failed | failed | — | — |
-| Q10 | 14.52 | failed | failed | — | — |
-| Q11 | 2.89 | failed | failed | — | — |
-| Q12 | 5.94 | failed | failed | — | — |
-| Q13 | 35.38 | failed | failed | — | — |
-| Q14 | 8.60 | failed | failed | — | — |
-| Q15 | 5.29 | failed | failed | — | — |
-| Q16 | 19.87 | failed | failed | — | — |
-| Q17 | 7.88 | failed | failed | — | — |
-| Q18 | 35.02 | failed | failed | — | — |
-| Q19 | 5.09 | failed | failed | — | — |
-| Q20 | 17.22 | failed | failed | — | — |
-| Q21 | 32.74 | failed | failed | — | — |
-| Q22 | 7.53 | failed | failed | — | — |
+| Q1 | **10.29** | 17.37 | 13.90 | 0.59 | 0.74 |
+| Q2 | 8.04 | **1.83** | 2.93 | 4.40 | 2.74 |
+| Q3 | **12.93** | 18.12 | 17.20 | 0.71 | 0.75 |
+| Q4 | 13.14 | **5.90** | 8.83 | 2.23 | 1.49 |
+| Q5 | 11.43 | **7.65** | 8.32 | 1.49 | 1.37 |
+| Q6 | 5.81 | **3.52** | 3.76 | 1.65 | 1.55 |
+| Q7 | 12.31 | **7.23** | 9.91 | 1.70 | 1.24 |
+| Q8 | 12.91 | 7.12 | **6.15** | 1.81 | 2.10 |
+| Q9 | **21.20** | 26.44 | 31.09 | 0.80 | 0.68 |
+| Q10 | 17.89 | **9.25** | 9.46 | 1.93 | 1.89 |
+| Q11 | 7.99 | **1.51** | 2.09 | 5.29 | 3.82 |
+| Q12 | 10.87 | **6.12** | 6.35 | 1.78 | 1.71 |
+| Q13 | **15.16** | 29.10 | 36.87 | 0.52 | 0.41 |
+| Q14 | 10.95 | 7.24 | **6.96** | 1.51 | 1.57 |
+| Q15 | 12.04 | n/a | n/a | — | — |
+| Q16 | 20.57 | **9.64** | 12.72 | 2.13 | 1.62 |
+| Q17 | **10.46** | 13.20 | 12.15 | 0.79 | 0.86 |
+| Q18 | **18.00** | 36.35 | 39.35 | 0.50 | 0.46 |
+| Q19 | 7.16 | **6.94** | 7.88 | 1.03 | 0.91 |
+| Q20 | 15.94 | **6.23** | 7.20 | 2.56 | 2.21 |
+| Q21 | 23.49 | **23.32** | 29.22 | 1.01 | 0.80 |
+| Q22 | 13.18 | **2.40** | 3.55 | 5.48 | 3.71 |
 
-Raw results of earlier measurements are in [`project_duckdb/perf`](/project_duckdb/perf).
+Raw results: [`project_duckdb/perf/tproch-sf100-2026-11-28.tsv`](/project_duckdb/perf/tproch-sf100-2026-11-28.tsv);
+earlier measurements in [`project_duckdb/perf`](/project_duckdb/perf).
 
 ## Documentation
 
@@ -369,6 +380,7 @@ Raw results of earlier measurements are in [`project_duckdb/perf`](/project_duck
 | [Manual test plan](/project_duckdb/manual-test-plan.md) | Scenarios run by hand, with results |
 | [MTR suite](/storage/duckdb/mysql-test/duckdb) | Automated tests |
 | [TPC-H check](/project_duckdb/tpch/README.md) | Query-by-query status |
+| [Container image](/project_duckdb/docker/README.md) | Dockerfile: build and run the server with the plugin |
 
 ## Testing
 

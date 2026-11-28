@@ -975,6 +975,14 @@ AliSQL's and MariaDB's DuckDB engines (sum of the 22 means 63.8 s against
   with the plan checked); `offload_lateral` adds Q18's shape (no LATERAL).
   TPC-H 22/22 identical; no TPC-H query has a DISTINCT derived table, and
   `rtrim()` on a column is left only in Q8.
+- Result: at 1 VUser the sum of the 22 means went from 63.8 s to 22.1 s
+  (without Q15, which has no valid time on the other two: 21.7 s, AliSQL
+  20.6 s, MariaDB 25.7 s). HammerDB TPROC-H SF100 (2026-11-28, AliSQL and MariaDB rerun): within 1.08x of AliSQL's total at 1-8 VUsers and ahead of MariaDB; at 16 VUsers 1.13x AliSQL's and 1.01x MariaDB's total (all three engines completed). Still slower than AliSQL at 1 VUser: Q16, Q10, Q20, Q22, Q3,
+  Q13 (ratios 2.09 to 1.24), Q9, Q7, Q18. At 16 VUsers the short queries
+  (Q2, Q11, Q22, Q1, Q4) are 2-3x slower than on 2026-11-26 and the heavy
+  ones (Q13, Q18, Q21) faster: short queries wait behind heavy ones.
+  Raw results: `perf/tproch-sf100-2026-11-28.tsv`; tables in
+  `.github/README.md`, Performance.
 
 ### Q21 at SF100: anti joins and the join key (2026-11-24)
 
@@ -1001,7 +1009,8 @@ growing). Two causes in the SQL we sent, both from MySQL's plan:
   EXISTS (SELECT 1 FROM (SELECT ...) AS d WHERE <cond>)` when `d.c` is never
   NULL in d and d is used nowhere else (select list, GROUP BY, HAVING,
   ORDER BY, other joins, other WHERE parts): we print it so, without
-  DISTINCT, and DuckDB plans its own anti join (`derived_anti_marker()`).
+  DISTINCT, and DuckDB plans its own anti join (`derived_marker()`, which
+  since 2026-11-26 also prints EXISTS / IN inside OR).
   A column of another nest in `<cond>` is replaced by an equal outer
   column, as before.
 - Tests: MTR `offload_exists_pair` now also checks the DuckDB plan

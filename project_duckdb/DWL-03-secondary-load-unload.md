@@ -203,16 +203,21 @@ set with the columns to load. Writes are blocked for the whole load and a plain
 scan is consistent.
 
 ```
-load_table(TABLE &t)
- ├─ preconditions (PK, FK, binlog settings, attributes, not already in the lake)
- ├─ column types from the read set
- ├─ read executed GTID set
- ├─ BEGIN; CREATE SCHEMA IF NOT EXISTS lake.<db>; CREATE TABLE lake.<db>.<t>
- ├─ appender on lake.<db>.<t> (it writes inside the open transaction)
- ├─ scan primary handler: rnd_init / rnd_next → convert row → append
- ├─ close appender; check count(*) against rows read
- ├─ registry row with GTID set
- └─ COMMIT (one DuckLake snapshot)
+load_table_into_lake(thd, TABLE &t)        (updated 2026-11-28)
+ ├─ preconditions (PK, FK, binlog settings, attributes)
+ ├─ column types from the read set (+ weight columns, ENUM / SET indexes)
+ ├─ which copy it replaces: refresh after DDL, reattach / resync,
+ │  adopt_history_from; check only → structure check, error, nothing written
+ ├─ read executed GTID set and binary log position (the load position)
+ ├─ T1: BEGIN; CREATE SCHEMA IF NOT EXISTS lake.<db>;
+ │      CREATE TABLE <build table>; appender on it
+ ├─ scan primary handler: rnd_init / rnd_next → convert row → chunk;
+ │  each full chunk appended on an executor thread (progress in the stage
+ │  "copy load", SHOW PROCESSLIST, error log)
+ ├─ T1: close appender, check count(*) against rows read, COMMIT
+ └─ T2 (short, under apply_mutex): archived rows of a history copy, swap
+    the build table in, registry row with GTID set and position, COMMIT
+A crash between T1 and T2 leaves only the build table, dropped at open.
 ```
 
 ### Type mapping

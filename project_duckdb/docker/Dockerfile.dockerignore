@@ -1,0 +1,10 @@
+# Build context exclusions for project_duckdb/docker/Dockerfile (BuildKit
+# reads <Dockerfile>.dockerignore; with an older builder copy this file to
+# .dockerignore at the repository root).
+.git
+**/.git
+Claude
+.serena
+.merge_conflicts
+**/CMakeCache.txt
+**/CMakeFiles

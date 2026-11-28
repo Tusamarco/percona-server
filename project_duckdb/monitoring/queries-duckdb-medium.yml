@@ -65,6 +65,26 @@ mysql_duckdb_stages:
         usage: "GAUGE"
         description: "Rows expected (all connections in this stage)"
 
+# Sessions in a DuckDB state now, from performance_schema.processlist
+# (always filled: no stage consumer needed; no server-wide lock): one series
+# per state, with how many sessions are in it and how long the oldest has
+# been there. States: running query in DuckDB (until its first rows),
+# waiting for query slot (duckdb_max_concurrent_queries), waiting for
+# applier (read your own writes), waiting for copy refresh (DDL), copy load
+# (SECONDARY_LOAD). No rows when no session is in one (2026-11-28).
+mysql_duckdb_sessions:
+  query: "SELECT STATE AS state, COUNT(*) AS sessions, MAX(TIME) AS oldest_seconds FROM performance_schema.processlist WHERE STATE IN ('running query in DuckDB', 'waiting for query slot', 'waiting for applier', 'waiting for copy refresh', 'copy load') GROUP BY STATE"
+  metrics:
+    - state:
+        usage: "LABEL"
+        description: "DuckDB state of the sessions"
+    - sessions:
+        usage: "GAUGE"
+        description: "Sessions in this state now"
+    - oldest_seconds:
+        usage: "GAUGE"
+        description: "Seconds the oldest of them has been in its statement"
+
 # The last refusal as a reason code (the text before the first ':' or space:
 # unsupported_function, decimal_overflow, duckdb_prepare ...), never its
 # arguments (function or column names): a small, fixed set of series.

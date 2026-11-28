@@ -183,15 +183,27 @@ mutex serializes concurrent changes.
 Init()
  ├─ check mandatory variables          → fail if missing
  ├─ if !duckdb_enable                  → return 0 (inactive)
- └─ Lake::open()
-      ├─ resolve path, realpath
-      ├─ location checks                → fail or warn
-      ├─ create directories
-      ├─ catalog missing but data/ has files → fail
-      ├─ register static extensions, open DuckDB in memory
-      ├─ ATTACH ducklake, set temp_directory, memory_limit, threads
-      ├─ hardening settings
-      └─ reconcile with the data dictionary (DWL#3)
+ └─ Lake::open()                         (updated 2026-11-28)
+      ├─ resolve path, realpath; location checks          → fail or warn
+      ├─ lake.duckdb of 2026-11-25      → renamed repository.duckdb (+ WAL)
+      ├─ repository.duckdb missing and catalog.ducklake present → migrate
+      ├─ spill directory: duckdb_tmp_path or <lake>/tmp; no quote, not the
+      │  datadir or a schema directory  → fail
+      ├─ create directories, permission checks (also a custom tmp path)
+      ├─ remove leftover duckdb_temp_* spill files (logged with their size)
+      ├─ DuckLake data/ without catalog → fail (archived rows would be lost)
+      ├─ remove an interrupted migration (repository.duckdb.migrating)
+      ├─ start the executor pool (duckdb_executor_threads, 0 = one per core)
+      └─ on an executor thread: open_duckdb()
+           ├─ register static extensions, open DuckDB in memory
+           ├─ migrate_from_ducklake() when needed (row counts compared)
+           ├─ ATTACH '<lake>/repository.duckdb' AS lake
+           ├─ SET temp_directory, memory_limit, threads
+           ├─ hardening: allowed_directories (lake, tmp), no external access
+           ├─ Registry::reload(): the copies' registry (lake.__mysql.tables)
+           └─ drop_build_leftovers(): build tables of a load interrupted
+              between its two transactions (DWL#3)
+then open_engine() starts the binlog reader (DWL#4).
 ```
 
 ### Lake manager

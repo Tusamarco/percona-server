@@ -28,6 +28,18 @@ def rate(name):
     return f"rate({gs(name)}[$__rate_interval])"
 
 
+def sess(state, col="sessions"):
+    """Sessions in a DuckDB state now (custom query mysql_duckdb_sessions);
+    0 when none."""
+    return (f"sum(mysql_duckdb_sessions_{col}{{{SVC},state=\"{state}\"}}) "
+            f"or vector(0)")
+
+
+def sess_max(state):
+    return (f"max(mysql_duckdb_sessions_oldest_seconds{{{SVC},state=\"{state}\"}}) "
+            f"or vector(0)")
+
+
 _id = [0]
 
 
@@ -204,6 +216,107 @@ panels += [
               "in DuckDB."),
 ]
 y += 4
+
+# ------------------------------------------------------------- Concurrency
+panels.append(row("Offloaded queries now (concurrency)", y)); y += 1
+panels += [
+    stat("Holding a slot", [target(f"sum({gs('duckdb_queries_running')})",
+                                   "running")], 0, y, w=4, graph=True,
+         desc="duckdb_queries_running: offloaded queries holding a query "
+              "slot now (computing in DuckDB or sending rows)."),
+    stat("Computing in DuckDB", [target(sess("running query in DuckDB"),
+                                        "computing")], 4, y, w=4, graph=True,
+         desc="Sessions in the stage 'running query in DuckDB': DuckDB "
+              "computes their first rows (joins, aggregates, sorts). "
+              "Custom query mysql_duckdb_sessions."),
+    stat("Waiting for a slot", [target(sess("waiting for query slot"),
+                                       "waiting")], 8, y, w=4, graph=True,
+         desc="Sessions waiting for a query slot "
+              "(duckdb_max_concurrent_queries), SHOW PROCESSLIST 'Waiting "
+              "for a DuckDB query slot'.",
+         thresholds=[{"color": "green", "value": None},
+                     {"color": "orange", "value": 1},
+                     {"color": "red", "value": 10}]),
+    stat("Oldest slot wait", [target(sess_max("waiting for query slot"),
+                                     "oldest")], 12, y, w=4, unit="s",
+         desc="How long the oldest session waiting for a slot has been in "
+              "its statement.",
+         thresholds=[{"color": "green", "value": None},
+                     {"color": "orange", "value": 10},
+                     {"color": "red", "value": 60}]),
+    stat("DuckDB memory used", [target(
+        f"100 * sum({gs('duckdb_memory_used_bytes')}) / "
+        f"clamp_min(sum({gv('duckdb_memory_limit')}), 1)", "used")],
+        16, y, w=4, unit="percent", decimals=0, graph=True,
+        desc="duckdb_memory_used_bytes / duckdb_memory_limit. Near 100% "
+             "with several queries running: they spill.",
+        thresholds=[{"color": "green", "value": None},
+                    {"color": "orange", "value": 80},
+                    {"color": "red", "value": 95}]),
+    stat("Spill", [target(f"sum({gs('duckdb_temp_spill_bytes')})", "spill")],
+         20, y, w=4, unit="bytes", graph=True,
+         desc="duckdb_temp_spill_bytes: data DuckDB wrote to its temporary "
+              "directory (duckdb_tmp_path) because of the memory limit.",
+         thresholds=[{"color": "green", "value": None},
+                     {"color": "orange", "value": 1}]),
+]
+y += 4
+panels += [
+    timeseries("Offloaded queries by state", [
+        target(f"sum({gs('duckdb_queries_running')})", "holding a slot"),
+        target(sess("running query in DuckDB"), "computing first rows"),
+        target(sess("waiting for query slot"), "waiting for a slot"),
+        target(sess("waiting for applier"), "waiting for the applier"),
+        target(sess("waiting for copy refresh"), "waiting for a copy refresh"),
+        target(f"sum({gv('duckdb_max_concurrent_queries')})",
+               "duckdb_max_concurrent_queries (0: max(2, cores / 4))")],
+        0, y, w=12, unit="short",
+        desc="Running: holding a slot (duckdb_queries_running), of which "
+             "computing the first rows in DuckDB. Pending: waiting for a "
+             "slot, for the applier (read your own writes), for a copy "
+             "refresh after DDL. From the status variables and the custom "
+             "query mysql_duckdb_sessions."),
+    timeseries("Average wait per query", [
+        target(f"sum({rate('duckdb_query_slot_wait_us')}) / clamp_min("
+               f"sum({rate('duckdb_query_slot_waits')}), 1e-9) / 1e6",
+               "query slot"),
+        target(f"sum({rate('duckdb_executor_queue_wait_us')}) / clamp_min("
+               f"sum({rate('duckdb_executor_queue_waits')}), 1e-9) / 1e6",
+               "executor thread")],
+        12, y, w=6, unit="s",
+        desc="Average wait of the queries that waited: for a query slot "
+             "(duckdb_query_slot_wait_us / _waits) and for a free executor "
+             "thread (duckdb_executor_queue_wait_us / _waits)."),
+    timeseries("Memory and spill", [
+        target(f"sum({gs('duckdb_memory_used_bytes')})", "memory used"),
+        target(f"sum({gv('duckdb_memory_limit')})", "memory limit"),
+        target(f"sum({gs('duckdb_temp_spill_bytes')})", "spill")],
+        18, y, w=6, unit="bytes",
+        desc="Concurrency against memory: when the running queries need "
+             "more than duckdb_memory_limit, DuckDB spills and all of them "
+             "slow down. Lower duckdb_max_concurrent_queries if the spill "
+             "grows with the slots full."),
+]
+y += 8
+panels += [
+    timeseries("Oldest session per state", [
+        target(sess_max("running query in DuckDB"), "computing first rows"),
+        target(sess_max("waiting for query slot"), "waiting for a slot"),
+        target(sess_max("waiting for applier"), "waiting for the applier"),
+        target(sess_max("waiting for copy refresh"), "waiting for a copy refresh"),
+        target(sess_max("copy load"), "copy load (SECONDARY_LOAD)")],
+        0, y, w=12, unit="s",
+        desc="Seconds the oldest session in each state has been in its "
+             "statement (custom query mysql_duckdb_sessions)."),
+    timeseries("Waits per second", [
+        target(f"sum({rate('duckdb_query_slot_waits')})", "query slot waits"),
+        target(f"sum({rate('duckdb_executor_queue_waits')})", "executor queue waits"),
+        target(f"sum({rate('duckdb_offload_waits')})", "read-your-own-writes waits")],
+        12, y, w=12, unit="reqps",
+        desc="Queries that waited for a query slot, for an executor thread "
+             "(more than 1 ms), for the applier."),
+]
+y += 8
 
 # ----------------------------------------------------------- Query offload
 panels.append(row("Query offload", y)); y += 1
@@ -392,9 +505,14 @@ panels += [
         desc="Busy executor threads against duckdb_executor_threads, and "
              "tasks waiting. A queue that stays above 0: raise "
              "duckdb_executor_threads."),
-    timeseries("Executor tasks", [
-        target(f"sum({rate('duckdb_executor_tasks')})", "tasks")],
-        12, y, unit="ops", desc="DuckDB calls run by the executor."),
+    timeseries("Executor tasks and waits", [
+        target(f"sum({rate('duckdb_executor_tasks')})", "tasks"),
+        target(f"sum({rate('duckdb_executor_queue_waits')})", "tasks that waited (> 1 ms)"),
+        target(f"sum({rate('duckdb_executor_queue_wait_us')}) / 1e6",
+               "seconds waited per second")],
+        12, y, unit="ops",
+        desc="DuckDB calls run by the executor, those that waited for a "
+             "free thread, and the total wait (duckdb_executor_queue_*)."),
 ]
 y += 8
 panels += [
@@ -438,7 +556,7 @@ dashboard = {
     "description": "DuckDB secondary engine plugin: query offload, binlog "
                    "applier, copies, history, executor. Status counters from "
                    "PMM's mysqld_exporter; applier lag, copies and progress "
-                   "from the custom queries in queries-duckdb-medium.yml (copies, stages, last refusal code).",
+                   "from the custom queries in queries-duckdb-medium.yml (copies, sessions by DuckDB state, stages, last refusal code).",
     "tags": ["Percona", "MySQL", "DuckDB"],
     "editable": True, "graphTooltip": 1, "schemaVersion": 39,
     "time": {"from": "now-3h", "to": "now"}, "refresh": "30s",

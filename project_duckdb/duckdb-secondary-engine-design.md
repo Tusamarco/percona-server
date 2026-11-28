@@ -16,7 +16,7 @@ Changes from v0.4 (2026-11-18 to 2026-11-26):
 - Diagrams of the write and query paths ("Paths through the code"); data type mapping section; TODO list T0-T5 ("TODO from 2026-11-18"). MTR suite: 44 tests; 42 unit tests.
 - Storage moved from DuckLake to a native DuckDB database file, `repository.duckdb` (2026-11-25, Storage; named `lake.duckdb` for one day, renamed at startup); a DuckLake lake of an earlier version is migrated at the first start.
 - External review (2026-11-26): writes that the binary log would not carry in full (`sql_log_bin = 0`, `binlog_format` STATEMENT / MIXED, `binlog_row_image` MINIMAL / NOBLOB) are refused by the guard on tables with a copy; the applier marks a copy stale when a partial row image or a statement-logged change reaches it anyway; `binlog_order_commits` switched OFF after the load stops the applier (MTR `binlog_safety`).
-- Performance review against AliSQL and MariaDB (HammerDB TPROC-H SF100, 2026-11-25/26, DWL-06): correlated scalar / ALL / ANY subqueries printed as LATERAL, EXISTS / IN / NOT EXISTS inside OR as [NOT] EXISTS, DECIMAL arithmetic without redundant casts, CHAR columns compared without rtrim(), SUBSTRING with constant positions. Result: within 1.04x of AliSQL's total at 1-8 VUsers, ahead of MariaDB, the only engine completing 16 VUsers (`.github/README.md`, Performance).
+- Performance review against AliSQL and MariaDB (HammerDB TPROC-H SF100, 2026-11-25/26, DWL-06): correlated scalar / ALL / ANY subqueries printed as LATERAL, EXISTS / IN / NOT EXISTS inside OR as [NOT] EXISTS, DECIMAL arithmetic without redundant casts, CHAR columns compared without rtrim(), SUBSTRING with constant positions. Result: HammerDB TPROC-H SF100 (2026-11-28, AliSQL and MariaDB rerun): within 1.08x of AliSQL's total at 1-8 VUsers and ahead of MariaDB; at 16 VUsers 1.13x AliSQL's and 1.01x MariaDB's total (all three engines completed) (`.github/README.md`, Performance).
 
 Changes from v0.3 (what the implementation added or changed, 2026-11-07 to 2026-11-17):
 
@@ -120,7 +120,7 @@ The library `ha_duckdb.so` contains three plugins:
 
 ## Paths through the code
 
-Two diagrams, with the functions involved (2026-11-24): how a change
+Two diagrams, with the functions involved (reviewed 2026-11-28 against the code): how a change
 written to InnoDB reaches the DuckDB copy, and how a query reaches DuckDB
 and comes back. File names are under `storage/duckdb/`.
 
@@ -130,6 +130,7 @@ and comes back. File names are under `storage/duckdb/`.
 sequenceDiagram
     autonumber
     participant S as Client session
+    participant G as duckdb_guard (audit)<br/>duckdb_guard.cc
     participant M as MySQL (InnoDB + binary log)
     participant O as after_commit()<br/>duckdb_offload.cc
     participant R as BinlogReader thread<br/>duckdb_binlog_reader.cc
@@ -138,6 +139,8 @@ sequenceDiagram
     participant X as Executor thread<br/>Lake::Connection::execute
     participant L as DuckDB lake<br/>repository.duckdb
 
+    S->>G: INSERT / UPDATE / DELETE / TRUNCATE on a table with a copy:<br/>TABLE_ACCESS event, check_logged_write()
+    G-->>S: error if the binary log would not carry it in full<br/>(sql_log_bin = 0, binlog_format not ROW, binlog_row_image not FULL)
     S->>M: COMMIT
     M->>M: ordered_commit: binary log write, InnoDB commit
     M->>O: Trans_observer after_commit(log file, position)
@@ -151,6 +154,9 @@ sequenceDiagram
             R->>R: table_info(): loaded tables only, names, charsets,<br/>ENUM / SET elements, primary key (full metadata)
         else WRITE / UPDATE / DELETE rows
             R->>R: handle_rows(): skip tables not loaded or<br/>before their load position
+            opt partial row image or partial JSON update
+                R->>R: ddl_failed(): the copy becomes STALE,<br/>the applier goes on with the other tables
+            end
             R->>D: decode_row() / decode_value()
             D-->>R: Values (text in UTF-8 + collation weight,<br/>ENUM index, JSON text via set_json_to_text)
             R->>B: TableChanges insert / update / remove<br/>(collapsed per primary key, a tagged purge<br/>becomes an archive mark)
@@ -159,13 +165,15 @@ sequenceDiagram
         else QUERY event with DDL
             R->>R: parse_ddl() then handle_ddl(): commit_pending() first
             R->>X: rename_in_lake(), or refresh_copy():<br/>run_internal_statements(ALTER TABLE t SECONDARY_LOAD)<br/>then load_table_into_lake()
+        else QUERY event with DML (statement format, from a source)
+            R->>R: parse_dml_targets(): each loaded table it writes<br/>becomes STALE (ddl_failed()), the transaction goes on
         else TRANSACTION_PAYLOAD (compressed)
             R->>R: handle_payload(): decompress, handle_event() per event
         else XID / COMMIT
             R->>B: end_transaction(): Batch::add(), maybe_commit()
         end
     end
-    Note over R,B: commit when duckdb_apply_batch_max_trx / _max_rows /<br/>_max_delay_ms is reached, or a session waits (wait_applied)
+    Note over R,B: commit when duckdb_apply_batch_max_trx / _max_rows /<br/>_max_delay_ms is reached, or a session waits (wait_applied),<br/>a batch with only a new position (no change to a loaded table)<br/>within 60 s (kPositionCommitInterval)
     R->>X: commit_pending(): commit_batch(con, batch)
     X->>L: apply_mutex, BEGIN TRANSACTION
     loop every table of the batch: apply_table()
@@ -179,6 +187,12 @@ sequenceDiagram
     R->>R: m_applied = batch end, wake wait_applied() waiters
 ```
 
+0. **Before the write.** The `duckdb_guard` audit plugin refuses a write
+   to a table with a copy that the binary log would not carry in full
+   (`sql_log_bin = 0`, `binlog_format` STATEMENT or MIXED,
+   `binlog_row_image` MINIMAL or NOBLOB): the copy follows only the binary
+   log and would silently differ from InnoDB. The replication applier and
+   the plugin's own sessions are not checked.
 1. **Wake-up.** The plugin registers a transaction observer. Its
    `after_commit` hook runs after the InnoDB commit of each transaction,
    in binary log order (`binlog_order_commits = ON`), and hands the
@@ -194,7 +208,11 @@ sequenceDiagram
    `binlog_row_metadata = FULL`. `handle_rows()` decodes each row
    (`decode_row()`): text becomes UTF-8 and gets MySQL's collation weight
    when the collation needs one, ENUM / SET get their index, JSON its
-   printed text, TIME microseconds, and so on.
+   printed text, TIME microseconds, and so on. What cannot be applied
+   exactly makes that copy stale (`ddl_failed()`) while the applier goes
+   on: a partial row image or partial JSON update, and DML logged as a
+   statement (from a source with another `binlog_format`, found by
+   `parse_dml_targets()`).
 4. **Collapsing.** `TableChanges` keeps one final state per primary key
    for the whole batch (insert then update = one insert; insert then
    delete = nothing). In a transaction tagged `duckdb_avoid_purge`, a
@@ -208,6 +226,8 @@ sequenceDiagram
    each table's deletes, archive marks and inserts (Appender), and writes
    the applied position and GTID in the same commit. After a crash the
    applier resumes from that position: nothing is applied twice or lost.
+   When only the position moved (no change to a loaded table), it is
+   committed within 60 s, or at once when a session waits for it.
 7. **Freshness.** `wait_applied()` lets a session wait for its own last
    commit (read your own writes) and asks the reader to commit at once.
 
@@ -241,10 +261,15 @@ sequenceDiagram
         Q->>Q: prepare and optimize again for the secondary engine
         Q->>H: optimize()
         H->>H: wrote_in_transaction()? (own uncommitted rows)
-        H->>T: Generator::generate(): block_sql(), from_list(),<br/>conjuncts() / multi_eq(), expr(), function(),<br/>aggregate(), string_key() (collations), value_literal()
+        H->>T: Generator::generate(): block_sql(), from_list(),<br/>conjuncts() / multi_eq(), expr(), function(),<br/>aggregate(), string_key() (collations), value_literal(),<br/>lateral_keys() (correlated subqueries as LATERAL),<br/>derived_marker() ([NOT] EXISTS for MySQL's derived tables)
         T-->>H: DuckDB SQL, or refuse("reason")
         H->>R: wait_for_applier(): the session's last commit<br/>(duckdb_offload_wait_applied)
         H->>X: Lake::connect(), duckdb_prepare(): a bind error is a refusal
+        H->>H: QuerySlot::acquire(): at most duckdb_max_concurrent_queries<br/>at once, else wait (stage "waiting for query slot")
+        opt KILL QUERY / max_execution_time while waiting
+            H-->>Q: interrupted, stop_killed(): fatal error,<br/>never retried on InnoDB
+        end
+        H->>H: RunningStage (stage "running query in DuckDB")
         alt DECIMAL above 38 digits or grouped-string check
             H->>X: run_first(): duckdb_execute_prepared (materialized)
         else every other statement
@@ -267,6 +292,7 @@ sequenceDiagram
             end
             H->>H: duckdb_offload_queries, duckdb_offload_time_us
         end
+        Note over H: end of statement: ~OffloadContext() frees the query slot
     end
 ```
 
@@ -288,10 +314,16 @@ sequenceDiagram
 5. **Freshness.** The query waits until the applier has applied the
    session's last commit, so it reads its own writes.
 6. **Starting in DuckDB.** DuckDB prepares the SQL (a bind error is a
-   refusal) and starts it: the first chunk is fetched here, where DuckDB
+   refusal). The query then takes a query slot: at most
+   `duckdb_max_concurrent_queries` compute at once, the others wait
+   (stage `waiting for query slot`). It starts in DuckDB and the first
+   chunk is fetched here (stage `running query in DuckDB`), where DuckDB
    runs joins, aggregates and sorts. Any refusal or error up to this point
    lets MySQL run the query on InnoDB (`use_secondary_engine = ON`) or
-   report the reason (`FORCED`).
+   report the reason (`FORCED`). A query killed here (KILL QUERY,
+   `max_execution_time`, while waiting or computing) ends with the
+   interrupted error and is never retried on InnoDB. The slot is freed at
+   the end of the statement.
 7. **Execution.** Once MySQL marks the statement executed, our
    `execute_offloaded()` replaces MySQL's executor: it fetches the chunks
    on an executor thread and sends each row through MySQL's own result
