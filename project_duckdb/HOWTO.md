@@ -1118,12 +1118,28 @@ One row per copy in the lake (the plugin's registry,
 | Column | Content |
 |---|---|
 | `TABLE_SCHEMA`, `TABLE_NAME` | the MySQL table (after a RENAME TABLE, the new name once the applier has read it) |
-| `STATE` | `LOADED` (kept current by the applier), `REFRESHING` (the applier is reloading it after a DDL), `STALE` (kept but no longer updated: the history copy of a dropped table, or a refresh after DDL that failed; see the error log), `REFRESH_PENDING` (a refresh waits for a later RENAME) |
+| `STATE` | `LOADED` (kept current by the applier), `REFRESHING` (the applier is reloading it after a DDL), `STALE` (kept but no longer updated: the history copy of a dropped table, or a refresh after DDL that failed; see the error log), `REFRESH_PENDING` (a refresh waits for a later RENAME), `DIVERGED` (kept current, but `duckdb_history_delete` with force removed live rows: not offloaded until `SECONDARY_LOAD` again, section 8) |
 | `RETAIN_HISTORY` | `YES` for history tables |
 | `PRIMARY_KEY` | primary key columns, `a, b`; NULL for copies loaded before the key was recorded (the applier fills it) |
 | `WEIGHT_COLUMNS` | columns with a hidden weight column (non-binary collations, section 6); NULL if none or loaded before weights |
 | `LOAD_BINLOG_FILE`, `LOAD_BINLOG_POSITION`, `LOAD_GTID_SET` | binary log position and GTID set at load time: the applier skips what the load already contains |
 | `REFRESH_ROWS_DONE`, `REFRESH_ROWS_TOTAL` | while `REFRESHING`: rows copied so far and InnoDB's estimate of the total; NULL otherwise |
+
+### History requests (`INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`)
+
+```sql
+SELECT ID, KIND, TABLE_SCHEMA, TABLE_NAME, FORCE_LIVE, ROWS_CHANGED,
+       LIVE_ROWS_CHANGED, STATE, REQUESTED_BY, REQUESTED_AT
+  FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
+```
+
+One row per `duckdb_history_delete` applied on this server (section 8),
+from `lake.__mysql.history_requests`: `MODE` (`local`), `KIND`
+(`DELETE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
+`LIVE_ROWS_CHANGED` (live rows deleted with force: the copy became
+`DIVERGED`), `STATE` (`done`), `REQUESTED_BY` (user@host), `REQUESTED_AT`,
+`STATEMENT` (as written). Needs the PROCESS privilege, like
+`DUCKDB_TABLES`.
 
 Tables with `SECONDARY_ENGINE=duckdb` that are not loaded have no row; a
 `STALE` row whose table no longer exists is a history copy waiting for a
@@ -1312,8 +1328,13 @@ Test helpers (progress you can watch, clean stop): `duckdb_test_helpers.sql`.
 | `duckdb_history_check_only` | session | yes | OFF | ON, OFF | SECONDARY_LOAD of a history table only checks that it can take over a history copy (adopt, reattach, resync) and always ends with an error giving the result. |
 | `duckdb_unload_history_confirm` | session | yes | OFF | ON, OFF | Allows SECONDARY_UNLOAD of a history table and `duckdb_discard_stale_copy` of a history copy (archived rows are deleted). |
 
-Privilege registered by the plugin: `DUCKDB_HISTORY_READER` (needed for
-`duckdb_history_scope = FULL`).
+Privileges registered by the plugin: `DUCKDB_HISTORY_READER` (needed for
+`duckdb_history_scope = FULL`) and `DUCKDB_HISTORY_ADMIN` (needed for
+`duckdb_history_delete` / `duckdb_history_count`, section 8).
+
+Functions registered by the plugin (available while it is loaded, in every
+database): `duckdb_history_delete(statement, force)` and
+`duckdb_history_count(statement, force)` (section 8).
 
 Server variables the plugin depends on: `log_bin`, `binlog_format=ROW`,
 `binlog_row_image=FULL`, `binlog_row_metadata=FULL`, `gtid_mode=ON`,

@@ -46,7 +46,10 @@ flowchart LR
   `duckdb_avoid_purge`) become archive marks instead of deletes.
   `duckdb_history_scope = LIVE | FULL` (session variable or `SET_VAR` hint)
   chooses between live rows only and the full history. FULL scope requires
-  the `DUCKDB_HISTORY_READER` privilege.
+  the `DUCKDB_HISTORY_READER` privilege. Obsolete history is removed with
+  `SELECT duckdb_history_delete('DELETE FROM t WHERE ...', FALSE)`, a
+  function of the plugin that evaluates the WHERE exactly as MySQL would
+  (`DUCKDB_HISTORY_ADMIN`; local to each server for now).
 - **Consistent with InnoDB.** A transaction becomes visible in DuckDB only
   after its InnoDB commit. The applied position is committed in the same
   DuckDB transaction as the data. `duckdb_offload_wait_applied` gives

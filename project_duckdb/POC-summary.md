@@ -4,8 +4,9 @@ Copyright (c) 2026-present, Marco Tusa.
 
 Status on 2026-11-28. The proof of concept of DuckDB as a secondary engine
 for Percona Server 9.7 (branch `9.7-duckdb`) is complete except for one
-feature added to it late, history maintenance (DWL-08, design agreed,
-implementation next). This document says what was built, what it proves,
+feature added to it late, history maintenance (DWL-08): its phase 1
+(deleting archived rows, local mode) is done, update, undo and the
+replicated mode are next. This document says what was built, what it proves,
 what it does not do yet, and what comes next. Details are in the README,
 the design document and the worklogs.
 
@@ -37,7 +38,7 @@ submodules under `extra/duckdb`, `cmake/duckdb.cmake`, one line in
 | History retention: purges tagged `duckdb_avoid_purge` become archive marks; `duckdb_history_scope` LIVE / FULL, `DUCKDB_HISTORY_READER` | DWL-05 | done |
 | Query offload: translation to DuckDB SQL with MySQL's exact semantics or a named refusal (InnoDB answers) | DWL-06 | done for the POC scope |
 | FULL scope guard: a FULL query never falls back to InnoDB | DWL-07 | done |
-| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | design agreed, implementation next |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | phase 1 done (delete and dry run, local mode, 2026-11-28); update, undo, replicated mode next |
 
 Added during the POC beyond the original scope: read-your-own-writes,
 DDL on loaded and history tables, collation weight columns for every
@@ -156,17 +157,20 @@ performance review of 25-26 November. Per-query tables:
   not measured.
 - Backup only with the plugin stopped; no encryption; no systematic crash
   tests or consistency command.
-- Archived rows cannot be changed yet (DWL-08).
+- Archived rows can be deleted (local mode) but not yet updated, undone or
+  deleted on every server at once (DWL-08 phases 2-4).
 - Built and tested on Percona Server 9.7 only.
 
 ## 7. What remains for the POC
 
-DWL-08, history maintenance: `duckdb_history_delete` and
-`duckdb_history_update` as loadable functions, WHERE required, translated
-with MySQL's semantics, local by default or replicated through the binary
-log, with undo kept for `duckdb_history_undo_retention_days` and expired by
-each server's applier. Open: a dry-run function and retention 0 per
-request.
+DWL-08, history maintenance. Phase 1 is done (2026-11-28):
+`duckdb_history_delete` and the dry run `duckdb_history_count`, as
+loadable functions, WHERE required, translated with MySQL's semantics and
+the caller's privileges, local mode, force (copy `DIVERGED` until a
+reload), request log in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`.
+Next: `duckdb_history_update` (phase 2), undo with expiry by each server's
+applier and `duckdb_history_undo_retention_days` (phase 3), the replicated
+mode through the binary log (phase 4).
 
 ## 8. From POC to beta and general availability
 

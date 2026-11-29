@@ -593,6 +593,39 @@ SET SESSION duckdb_history_scope = LIVE;
 
 Updating an archived row is not possible: archived rows are history.
 
+### 7.3 Remove obsolete history
+
+Archived rows are only in DuckDB, so no DELETE reaches them. The plugin's
+functions do it, with the WHERE evaluated exactly as MySQL would. They need
+the `DUCKDB_HISTORY_ADMIN` privilege (root does not have it either):
+
+```sql
+GRANT DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+
+-- how many archived rows the statement would delete (nothing changes)
+SELECT duckdb_history_count('DELETE FROM readings WHERE read_at < ''2024-01-15''', FALSE);
+
+-- delete them from this server's copy
+SELECT duckdb_history_delete('DELETE FROM readings WHERE read_at < ''2024-01-15''', FALSE);
+-- -> request 1: N rows deleted
+
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = FULL;
+SELECT COUNT(*), MIN(read_at) FROM readings;                -- history now starts on Jan 15
+SET SESSION duckdb_history_scope = LIVE;
+
+SELECT ID, ROWS_CHANGED, REQUESTED_BY, STATEMENT
+  FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS;
+```
+
+- `FALSE` is `force`: only archived rows. With `TRUE` the live rows that
+  match are deleted from the copy too; InnoDB still has them, so the copy is
+  marked `DIVERGED` and its queries run on InnoDB until you load it again
+  (`ALTER TABLE readings SECONDARY_LOAD`).
+- The change is made only on this server and is not in the binary log: run
+  the same call on each replica.
+- A statement without WHERE is never run; ORDER BY, LIMIT, joins and
+  subqueries are refused; inside an open transaction the call is refused.
+
 ---
 
 ## 8. Archiving with partitions
