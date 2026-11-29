@@ -1,8 +1,10 @@
 # DWL#8: History maintenance: duckdb_history_delete and duckdb_history_update
 
-Affects: Percona Server 9.7 — Status: design agreed (2026-11-28; replaces
-the stored-procedure design of 2026-11-27), implementation in progress
-(phases 1-3 done 2026-11-28/29), part of the POC
+Affects: Percona Server 9.7 — Status: in progress, part of the POC.
+Design agreed 2026-11-28 (replaces the stored-procedure design of
+2026-11-27; undo revised 2026-11-29). Phases 1-3 done (2026-11-28/29:
+delete, update, dry run, undo per table, local mode); phase 4, the
+replicated mode, not started.
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -339,7 +341,7 @@ reads only its insert events. Local requests never touch it.
 | `duckdb_history_requests.cc/.h` (new) | the functions (init / main / deinit), checks, translation request, local apply, undo, undo purge |
 | `duckdb_binlog_reader.cc` | insert events of `__duckdb.history_requests` become requests in the batch stream |
 | `duckdb_applier.cc` | applies a request: batch commit, undo rows, statement, record, position |
-| `duckdb_binlog_reader.cc` (loop) | the hourly purge of expired undo copies when idle |
+| `duckdb_binlog_reader.cc` (loop) | about hourly when idle, the end of the undo windows that passed (`history_expire_due()`) |
 | `duckdb_registry.cc` | `lake.__mysql.history_requests` (record), state `DIVERGED`, per table `history_undo_days` and "has marked rows" |
 | `duckdb_load.cc` | attribute `history_undo_days` (checked against the global maximum), hidden column `__deleted_by` |
 | `duckdb_ddl.cc` | an undo-only attribute change is not a refresh |
@@ -380,7 +382,7 @@ next:
 | 1 | `duckdb_history_delete`, local mode, `force` FALSE and TRUE (`DIVERGED` state, no offload until a reload), every refusal, `DUCKDB_HISTORY_ADMIN`, the request log, `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`, status counters; `duckdb_history_count` (dry run, same translation) | done 2026-11-28, MTR `history_request_local` |
 | 2 | `duckdb_history_update` with constant SET values (weights, ENUM / SET indexes) | done 2026-11-29, MTR `history_request_update` |
 | 3 | Undo (revised 2026-11-29): table attribute `history_undo_days`, `duckdb_history_undo_max_retention_days` (default 1), session `duckdb_history_undo`, marks for deletes, narrow before-images for updates, no undo of live rows, `duckdb_history_undo`, `duckdb_history_undo_purge`, end of the window by the applier, undo-only attribute change without refresh, performance check | done 2026-11-29, MTR `history_request_undo` |
-| 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | |
+| 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | next (not started) |
 
 ## Phase 1 as implemented (2026-11-28)
 

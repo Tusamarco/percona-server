@@ -29,7 +29,8 @@ personal data in the copy.
    core changes exists (a view over a helper table, a second secondary
    table, ...), or a documented decision not to.
 3. Erasure requests: a documented procedure with DWL#8
-   (`duckdb_history_delete` with undo retention 0) and an audit trail;
+   (`duckdb_history_delete` with `SET SESSION duckdb_history_undo = OFF`,
+   so no marked rows are kept) and the request log as its audit trail;
    guidance in the operations guide.
 4. Retention policies (optional): archived rows older than N days removed
    automatically, by table attribute.
@@ -53,7 +54,7 @@ To write when the work starts (design note for Marco's review first).
 ## Test Plan
 
 - MTR: tagged DROP PARTITION archives the rows; FULL scope shows them.
-- Erasure procedure: the rows are gone from the copy, no undo copy kept,
+- Erasure procedure: the rows are gone from the copy, no marked rows kept,
   the request recorded.
 
 ## Open points

@@ -51,9 +51,9 @@ slots for concurrency, a spill directory, an `INFORMATION_SCHEMA` table,
 Performance Schema stages with progress, a PMM dashboard and a container
 image.
 
-In figures: about 16,300 lines of C++ in 22 source files, 27 system
-variables, 47 status variables, 46 MTR tests (every offloaded query run
-with offload OFF and FORCED and the results compared), 42 unit tests, a
+In figures (2026-11-29): about 18,700 lines of C++ in 23 source files, 29
+system variables, 51 status variables, 48 MTR tests (every offloaded query
+run with offload OFF and FORCED and the results compared), 43 unit tests, a
 manual test plan of 43 sections with a results log.
 
 ## 3. Principles kept
@@ -78,7 +78,7 @@ manual test plan of 43 sections with a results log.
 - TPC-H, 22 queries in HammerDB's MySQL form: 22 of 22 offloaded with
   InnoDB's results (scale factor 0.01 check), and all 22 run offloaded in
   HammerDB TPROC-H at scale factor 100.
-- 46 MTR tests, among them 8 collations with edge strings (combining
+- 48 MTR tests, among them 8 collations with edge strings (combining
   marks, ß, Turkish i, trailing spaces), client character sets other than
   utf8mb4, TIMESTAMP functions under several session time zones, DECIMAL
   overflow, generated columns, binary log safety, kill and concurrency.

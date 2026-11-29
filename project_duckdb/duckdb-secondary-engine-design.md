@@ -677,8 +677,8 @@ clustered delete). The replicated mode follows.
 
 - Resource limits: `duckdb_memory_limit` and `duckdb_threads` are mandatory and dynamic.
 - DDL on a base table without history invalidates the secondary copy and requires a reload; with history, see Durability of the history.
-- Observability (implemented): 31 status variables (applier state and position, applied position and GTID, batches, changes, pieces, purges and archived rows, DDL refreshes / renames / failures, offloaded and refused queries with the last reason, guard counters, executor pool) and `INFORMATION_SCHEMA.DUCKDB_TABLES`; the optimizer trace and EXPLAIN notes for offload. Since 2026-11-20 also the apply lag in seconds and in bytes across files, a numeric applier state, DuckDB memory and spill, the total offloaded query time, and a PMM / Grafana dashboard with custom queries (`monitoring/`). Still to do: time split between decode and commit, lake size on disk (Phased plan, phase 3).
-- Testing (implemented): MTR suite `duckdb` (26 tests: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (41); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
+- Observability (implemented): 51 status variables (2026-11-29; applier state and position, applied position and GTID, batches, changes, pieces, purges and archived rows, DDL refreshes / renames / failures, offloaded and refused queries with the last reason, guard counters, executor pool) and `INFORMATION_SCHEMA.DUCKDB_TABLES`; the optimizer trace and EXPLAIN notes for offload. Since 2026-11-20 also the apply lag in seconds and in bytes across files, a numeric applier state, DuckDB memory and spill, the total offloaded query time, and a PMM / Grafana dashboard with custom queries (`monitoring/`). Still to do: time split between decode and commit, lake size on disk (Phased plan, phase 3).
+- Testing (implemented): MTR suite `duckdb` (48 tests on 2026-11-29: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (43); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
 
 ## Build and source integration
 
@@ -1155,13 +1155,9 @@ history)
       for updates, never live rows, end of the window by the applier, an
       undo-only attribute change without refresh (MTR
       `history_request_undo`; cost measured in DWL-08).
-- [ ] Phase 4: replicated mode.
-- [ ] `duckdb_history_delete` / `duckdb_history_update` (DWL#8): loadable
-      functions, WHERE required, MySQL semantics through the offload
-      translator, `force`, local by default or replicated through
-      `__duckdb.history_requests`, undo per table (attribute, row marks),
-      `DIVERGED` state, `DUCKDB_HISTORY_ADMIN`. Design agreed; open points
-      in DWL-08 (dry run, retention 0 per request).
+- [ ] Phase 4: replicated mode (third argument), the request written to
+      `__duckdb.history_requests` by a plugin session and applied by every
+      server's applier at its binary log position (DWL-08).
 
 **Leftovers of the 2026-11-18 review**
 - [x] B1: the DECIMAL first run materializes the whole result. Decided
@@ -1236,7 +1232,7 @@ Needed for general availability:
 | Packaging | One tarball; plugin size (about 1.5 GB with debug info, stripped release); ICU symbol clash between the server (ICU 77) and DuckDB's icu extension (hidden visibility, to test) | missing (DWL#21) |
 | Security and compliance | Encryption (designed, keyring component), erasure requests against history copies (a purge keeps the personal data), privileges reviewed | designed (DWL#19, DWL#17) |
 | Upgrade policy | DuckDB version upgrades and the storage format of the lake file (the one-time DuckLake migration exists since 2026-11-25) | missing (DWL#22) |
-| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 46 tests; 42 unit tests) (DWL#15) |
+| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 48 tests; 43 unit tests) (DWL#15) |
 | Documentation | Operations guide (sizing, monitoring, failure scenarios), beyond HOWTO and TUTORIAL | partial (DWL#23) |
 
 ### SQL gaps by priority

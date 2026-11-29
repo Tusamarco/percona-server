@@ -177,11 +177,12 @@ for a session that inherits FULL from the global value.
 - Archive timestamp: resolved, the original commit timestamp of the GTID
   event (the current time when it is 0).
 - A purge job that forgets the tag deletes history: inherent to the design.
-- Archived rows cannot be reached by DML (InnoDB does not have them):
-  deleting or correcting them is DWL#8 (`duckdb_history_delete`, phase 1
-  done 2026-11-28).
   The purge job must reset `gtid_next` to `AUTOMATIC` right after the purge
   (the tag stays in effect for the session until then).
+- Archived rows cannot be reached by DML (InnoDB does not have them):
+  deleting or correcting them is DWL#8 (`duckdb_history_delete`,
+  `duckdb_history_update`, undo per table; phases 1-3 done 2026-11-28/29,
+  the replicated mode next).
 
 ## Test Plan
 
