@@ -139,7 +139,7 @@ cover them is [DWL-09](/project_duckdb/DWL-09-sql-coverage-extension.md).
 Build (the first build compiles DuckDB and takes a while):
 
 ```bash
-git clone -b 9.7-duckdb https://github.com/Tusamarco/percona-server.git
+git clone -b 9.7-duckdb https://github.com/Tusamarco/percona-server-duckdb-se.git percona-server
 cd percona-server
 git submodule update --init extra/duckdb/duckdb extra/duckdb/ducklake extra/duckdb/croaring
 mkdir ../build && cd ../build

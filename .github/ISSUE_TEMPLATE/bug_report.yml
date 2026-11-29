@@ -1,35 +1,63 @@
-# Copyright (c) 2026, Oracle and/or its affiliates.
+# Copyright (c) 2026-present, Marco Tusa.
 name: Bug report
-description: Report incorrect or unexpected server behavior
+description: A reproducible problem with the DuckDB secondary engine (DUCKDB_SE)
 labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Security vulnerabilities must **not** be filed here. Report them through
-        <https://www.oracle.com/corporate/security-practices/assurance/vulnerability/>.
+        DUCKDB_SE is a proof of concept, not for production use. Thank you for
+        trying it and for taking the time to report what went wrong.
+
+        **Security problems must not be filed here.** Report them privately:
+        <https://github.com/Tusamarco/percona-server-duckdb-se/security/advisories/new>.
+
+        Opinions, ideas and questions are welcome in
+        [Discussions](https://github.com/Tusamarco/percona-server-duckdb-se/discussions).
   - type: input
-    id: version
+    id: build
     attributes:
-      label: MySQL version / commit
-      placeholder: "9.x trunk @ <sha>, or 8.4.x"
+      label: Build
+      description: Commit of branch 9.7-duckdb, debug or release, compiler, OS.
+      placeholder: "9.7-duckdb @ 13cad0ee9, RelWithDebInfo, clang 21, Fedora 43"
+    validations: { required: true }
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: >
+        The duckdb_* settings and the binary log settings (binlog_format,
+        binlog_row_image, binlog_row_metadata, gtid_mode), as in my.cnf.
+      render: ini
     validations: { required: true }
   - type: textarea
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal SQL or MTR case if possible.
+      description: The smallest SQL (or MTR) case that shows the problem.
       placeholder: |
-        CREATE TABLE t (...);
-        ...
+        CREATE TABLE t (...) SECONDARY_ENGINE = duckdb;
+        INSERT INTO t VALUES (...);
+        ALTER TABLE t SECONDARY_LOAD;
+        SET SESSION use_secondary_engine = FORCED;
+        SELECT ...;
+      render: sql
     validations: { required: true }
   - type: textarea
     id: expected
     attributes:
-      label: Expected vs actual result
+      label: Expected result
+      description: What InnoDB returns (the same query with use_secondary_engine = OFF).
     validations: { required: true }
-  - type: input
-    id: platform
+  - type: textarea
+    id: actual
     attributes:
-      label: Platform / compiler
-      placeholder: "Ubuntu 24.04, gcc 13"
+      label: Actual result
+      description: What DuckDB returns with use_secondary_engine = FORCED, or the error.
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes:
+      label: Error log
+      description: The lines from the plugin ("Plugin duckdb reported"), with log_error_verbosity = 3.
+      render: text

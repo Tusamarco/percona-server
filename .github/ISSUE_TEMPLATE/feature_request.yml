@@ -1,15 +1,50 @@
-# Copyright (c) 2026, Oracle and/or its affiliates.
+# Copyright (c) 2026-present, Marco Tusa.
 name: Feature request
-description: Propose an enhancement
+description: Propose an enhancement to the DuckDB secondary engine (DUCKDB_SE)
 labels: ["feature-request", "needs-triage"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        The work from the proof of concept to beta and GA is planned in
+        worklogs DWL-09 to DWL-23
+        ([worklog index](https://github.com/Tusamarco/percona-server-duckdb-se/blob/9.7-duckdb/project_duckdb/worklog-index.md)).
+        If the idea is still open-ended, starting in
+        [Discussions](https://github.com/Tusamarco/percona-server-duckdb-se/discussions)
+        is often better.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Query offload (SQL coverage, types, functions)
+        - Binlog applier and DDL
+        - History (retain_history, history maintenance)
+        - SECONDARY_LOAD / UNLOAD, storage
+        - Operations (monitoring, backup, packaging, upgrade)
+        - Security
+        - Other
+    validations: { required: true }
   - type: textarea
     id: problem
     attributes:
       label: Problem / use case
+      description: What we cannot do today, and why it matters to you.
     validations: { required: true }
   - type: textarea
     id: proposal
     attributes:
       label: Proposed behavior
+      description: What it should do; SQL examples help.
     validations: { required: true }
+  - type: input
+    id: worklog
+    attributes:
+      label: Related worklog, if any
+      placeholder: "DWL-09"
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Taking part
+      options:
+        - label: I can test a build with this feature on my data.

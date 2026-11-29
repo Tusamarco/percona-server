@@ -31,6 +31,7 @@ duckdb_encryption
 duckdb_executor_stack_size
 duckdb_executor_threads
 duckdb_history_check_only
+duckdb_history_request_wait_timeout
 duckdb_history_scope
 duckdb_history_undo
 duckdb_history_undo_max_retention_days

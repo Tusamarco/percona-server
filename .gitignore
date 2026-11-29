@@ -40,3 +40,6 @@ scalability_jobs_*
 
 .serena
 .merge_conflicts
+
+# Claude Code working notes (local, not part of the source tree)
+/Claude/
