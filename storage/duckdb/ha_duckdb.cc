@@ -43,6 +43,7 @@
 #include "storage/duckdb/duckdb_binlog_reader.h"
 #include "storage/duckdb/duckdb_executor.h"
 #include "storage/duckdb/duckdb_guard.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 #include "storage/duckdb/duckdb_i_s.h"
 #include "storage/duckdb/duckdb_lake.h"
 #include "storage/duckdb/duckdb_load.h"
@@ -962,6 +963,15 @@ int show_query_slot_waits(THD *, SHOW_VAR *var, char *buff) {
   return 0;
 }
 
+template <unsigned long long (*F)()>
+int show_counter(THD *, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->scope = SHOW_SCOPE_GLOBAL;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = static_cast<longlong>(F());
+  return 0;
+}
+
 int show_query_slot_wait_us(THD *, SHOW_VAR *var, char *buff) {
   var->type = SHOW_LONGLONG;
   var->scope = SHOW_SCOPE_GLOBAL;
@@ -1020,6 +1030,15 @@ SHOW_VAR duckdb_status_variables[] = {
     {"duckdb_query_slot_wait_us",
      reinterpret_cast<char *>(&show_query_slot_wait_us), SHOW_FUNC,
      SHOW_SCOPE_GLOBAL},
+    {"duckdb_history_requests",
+     reinterpret_cast<char *>(&show_counter<history_requests_done>), SHOW_FUNC,
+     SHOW_SCOPE_GLOBAL},
+    {"duckdb_history_request_rows",
+     reinterpret_cast<char *>(&show_counter<history_request_rows>), SHOW_FUNC,
+     SHOW_SCOPE_GLOBAL},
+    {"duckdb_history_request_failures",
+     reinterpret_cast<char *>(&show_counter<history_request_failures>),
+     SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"duckdb_executor_queue_waits",
      reinterpret_cast<char *>(&show_executor_queue_waits), SHOW_FUNC,
      SHOW_SCOPE_GLOBAL},
@@ -1145,9 +1164,12 @@ uint partition_flags() {
 // when nothing was acquired.
 void release_privilege() {
   if (privilege_service == nullptr) return;
-  if (privilege_registered)
+  if (privilege_registered) {
     privilege_service->unregister_privilege(
         STRING_WITH_LEN(kHistoryReaderPrivilege));
+    privilege_service->unregister_privilege(
+        kHistoryAdminPrivilege, strlen(kHistoryAdminPrivilege));
+  }
   privilege_registered = false;
   if (reg_srv != nullptr)
     reg_srv->release(reinterpret_cast<my_h_service>(
@@ -1165,6 +1187,7 @@ int duckdb_init_impl(MYSQL_PLUGIN p) {
   register_progress_stages();
   install_json_decoder();
   auto fail = [] {
+    unregister_history_functions(reg_srv);
     release_privilege();
     unregister_offload_observer(plugin_handle);
     deinit_logging_service_for_plugin(&reg_srv, &log_bi, &log_bs);
@@ -1214,12 +1237,23 @@ int duckdb_init_impl(MYSQL_PLUGIN p) {
     privilege_service =
         reinterpret_cast<SERVICE_TYPE(dynamic_privilege_register) *>(handle);
     if (privilege_service->register_privilege(
-            STRING_WITH_LEN(kHistoryReaderPrivilege))) {
-      DUCKDB_LOG_ERROR("cannot register the %s privilege. Plugin not loaded.",
-                       kHistoryReaderPrivilege);
+            STRING_WITH_LEN(kHistoryReaderPrivilege)) ||
+        privilege_service->register_privilege(
+            kHistoryAdminPrivilege, strlen(kHistoryAdminPrivilege))) {
+      DUCKDB_LOG_ERROR("cannot register the %s and %s privileges. Plugin not "
+                       "loaded.",
+                       kHistoryReaderPrivilege, kHistoryAdminPrivilege);
       return fail();
     }
     privilege_registered = true;
+  }
+  // History maintenance functions (DWL#8), available while the plugin is
+  // loaded.
+  if (register_history_functions(reg_srv)) {
+    DUCKDB_LOG_ERROR(
+        "cannot register the history maintenance functions. Plugin not "
+        "loaded.");
+    return fail();
   }
   if (srv_encryption) {
     DUCKDB_LOG_ERROR(
@@ -1273,6 +1307,7 @@ int duckdb_deinit_impl(MYSQL_PLUGIN) {
     refresh_status();
   }
   unregister_offload_observer(plugin_handle);
+  unregister_history_functions(reg_srv);
   release_privilege();
   deinit_logging_service_for_plugin(&reg_srv, &log_bi, &log_bs);
   return 0;
@@ -1287,6 +1322,7 @@ void cleanup_failed_init() {
   } catch (...) {
   }
   unregister_offload_observer(plugin_handle);
+  if (reg_srv != nullptr) unregister_history_functions(reg_srv);
   release_privilege();
   if (log_bi != nullptr)
     deinit_logging_service_for_plugin(&reg_srv, &log_bi, &log_bs);
@@ -1519,6 +1555,23 @@ mysql_declare_plugin(duckdb){
         "INFORMATION_SCHEMA.DUCKDB_TABLES: the tables in the DuckDB repository",
         PLUGIN_LICENSE_GPL,
         duckdb_se::i_s_tables_init,
+        nullptr,
+        nullptr,
+        0x0001,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+    },
+    {
+        MYSQL_INFORMATION_SCHEMA_PLUGIN,
+        &duckdb_se::i_s_history_requests_descriptor,
+        "DUCKDB_HISTORY_REQUESTS",
+        "Marco Tusa",
+        "INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS: the history maintenance "
+        "requests applied on this server",
+        PLUGIN_LICENSE_GPL,
+        duckdb_se::i_s_history_requests_init,
         nullptr,
         nullptr,
         0x0001,

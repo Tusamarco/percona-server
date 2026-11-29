@@ -26,6 +26,7 @@
 #include "sql/sql_class.h"
 #include "sql/sql_optimizer.h"
 #include "storage/duckdb/duckdb_collation.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 #include "storage/duckdb/duckdb_load.h"  // history_scope_full
 #include "storage/duckdb/duckdb_registry.h"
 #include "storage/duckdb/duckdb_types.h"  // quote_ident
@@ -442,6 +443,10 @@ bool Generator::table_ref(Table_ref *tr, std::string *out) {
     TableState state;
     if (!Registry::instance().snapshot(db, name, &state) || !state.usable())
       return refuse("not_loaded:" + db + "." + name);
+    // A history request with force changed live rows (DWL#8): the copy no
+    // longer has InnoDB's rows until it is loaded again.
+    if (state.diverged && !history_translating())
+      return refuse("diverged:" + db + "." + name);
     if (table->s->primary_key == MAX_KEY) return refuse("no_primary_key");
     const KEY &pk = table->key_info[table->s->primary_key];
     std::string negated;
@@ -1585,7 +1590,8 @@ bool Generator::generate(LEX *lex, std::string *sql,
   // needs DUCKDB_HISTORY_READER at query time too (a session can inherit
   // FULL from the global value).
   m_full = history_scope_full(m_thd);
-  if (m_full && !m_thd->security_context()
+  // A history request checks DUCKDB_HISTORY_ADMIN itself (DWL#8).
+  if (m_full && !history_translating() && !m_thd->security_context()
                      ->has_global_grant(STRING_WITH_LEN("DUCKDB_HISTORY_READER"))
                      .first)
     return refuse("history_scope_full_without_privilege");

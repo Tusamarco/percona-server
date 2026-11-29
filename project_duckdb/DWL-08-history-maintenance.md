@@ -1,8 +1,8 @@
 # DWL#8: History maintenance: duckdb_history_delete and duckdb_history_update
 
 Affects: Percona Server 9.7 — Status: design agreed (2026-11-28; replaces
-the stored-procedure design of 2026-11-27), pending implementation, part of
-the POC
+the stored-procedure design of 2026-11-27), implementation in progress
+(phase 1 done 2026-11-28), part of the POC
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -28,6 +28,16 @@ Decisions (Marco, 2026-11-27/28):
   (`duckdb_history_undo(<id>)`). The undo copy expires after
   `duckdb_history_undo_retention_days`; each server's binlog applier
   deletes expired undo copies, when idle (see "Undo and its expiry").
+- Dry run: `duckdb_history_count(statement, force)` returns how many rows
+  the statement would change, changing nothing (2026-11-28).
+- Retention 0 for one request: `duckdb_history_undo_retention_days` is a
+  global and session variable; `SET SESSION
+  duckdb_history_undo_retention_days = 0` before a request writes no undo
+  copy (legal erasure), no extra argument (2026-11-28).
+- First version: UPDATE sets constants only (`SET flag = 1`), the plugin
+  computes the hidden columns of a value (collation weight, ENUM / SET
+  index); undo is newest first per table (a request cannot be undone while
+  a later request on the same table is in place) (2026-11-28).
 
 ## Description
 
@@ -66,11 +76,12 @@ with the time its undo copy expires.
 ```sql
 SELECT duckdb_history_undo(42);        -- restores request 42 on this server
 SELECT duckdb_history_undo_purge(42);  -- drops request 42's undo copy now
+SELECT duckdb_history_count('DELETE FROM shop.orders WHERE created_at < ''2020-01-01''', FALSE);  -- rows it would change
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `duckdb_history_undo_retention_days` | 7 | days an undo copy is kept (global, dynamic; applies to new requests). 0: no undo copy is written, for legal erasure, where the undo copy would be the data to erase |
+| `duckdb_history_undo_retention_days` | 7 | days an undo copy is kept (global and session, dynamic; applies to new requests). 0: no undo copy is written, for legal erasure, where the undo copy would be the data to erase |
 
 ## Requirements
 
@@ -162,10 +173,15 @@ today), so no session is nested in the caller's thread.
 
 ### Translation
 
-The statement is parsed by the server's parser in the internal session;
-`SELECT 1 FROM db.t WHERE <cond>` (and the SET values) are prepared on the
-InnoDB table, and the offload translator turns the Items into DuckDB SQL
-as for a query (collation keys, PAD SPACE, constants). The DuckDB
+The statement is parsed by the server's parser in the internal session
+(with the caller's `sql_mode`, `time_zone` and character sets);
+`SELECT <primary key> FROM db.t WHERE <cond>` is prepared on the InnoDB
+table with offload FORCED, FULL scope and a translate-only flag: the
+offload hook runs the generator (`conjuncts()`) and hands back the WHERE in
+DuckDB SQL instead of executing (collation keys, PAD SPACE, constants), so
+anything the offload refuses is refused here with the same reason. SET
+values are constants; their hidden columns (weights, ENUM / SET indexes)
+are computed in C++ as the applier does. The DuckDB
 statement is stored with the request, so in replicated mode every server
 runs the SQL made on the source with the source's rules and never parses
 MySQL syntax itself. DuckDB's own dialect was refused: `WHERE status =
@@ -188,8 +204,11 @@ Each server keeps, expires and restores the undo copies of the requests it
 applied, local or replicated: undo copies are local data, never
 replicated (`duckdb_history_undo` on one server does not undo elsewhere).
 
-- **Kept**: in `lake.__mysql.history_undo`, written in the same DuckDB
-  transaction as the change, with the request id. The request record gets
+- **Kept**: in a table per request, `lake.__mysql.undo_<id>` (`CREATE TABLE
+  ... AS SELECT * FROM lake.db.t WHERE <the request's condition>`), written
+  in the same DuckDB transaction as the change. A restore deletes the rows
+  it changed (by primary key and `__archived_at`) and inserts the undo
+  rows back; expiry is a DROP TABLE. Newest first per table. The request record gets
   its expiry time: request time + `duckdb_history_undo_retention_days`
   (fixed when the request runs: a later change of the variable applies to
   new requests).
@@ -255,24 +274,63 @@ reads only its insert events. Local requests never touch it.
   separate ranges), GTID (replicated), mode, table, kind, force, rows,
   state (`done`, `failed: ...`, `undone`, `undo expired`), time, undo
   expiry time.
-- `lake.__mysql.history_undo`: request id, the deleted rows (or the old
-  values of the updated columns, by primary key and `__archived_at`).
+- `lake.__mysql.undo_<id>`: the rows a request deleted or the full rows
+  before it updated them, with every hidden column.
 
-### Open points (for Marco)
+### Why undo is needed
 
-1. **Why undo is needed** (decided 2026-11-28, kept as the reason): a
-   copy's archived rows exist only in DuckDB; once deleted on a server
-   nothing brings them back there (InnoDB does not have them, and there is
-   no way to move rows from another server's copy). Local mode lets the
-   DBA stop after the first server; undo lets them restore that server.
-   Retention 0 per request (for legal erasure) is the global variable set
-   to 0 for the session that runs it, or a fourth argument: to decide at
-   implementation.
-2. **Dry run.** `SELECT duckdb_history_count('DELETE ...', FALSE)`: how
-   many rows the statement would change, nothing changed (proposal: yes,
-   cheap and safer).
-3. **Size.** No limit (DuckDB deletes and updates by predicate are fast);
-   progress shown in the stage of the session that waits.
+A copy's archived rows exist only in DuckDB; once deleted on a server
+nothing brings them back there (InnoDB does not have them, and there is no
+way to move rows from another server's copy). Local mode lets the DBA stop
+after the first server; undo lets them restore that server.
+
+### Size
+
+No limit (DuckDB deletes and updates by predicate are fast); progress is
+shown in the stage of the session that waits.
+
+## Implementation plan (agreed 2026-11-28)
+
+One phase at a time, each with MTR tests and Marco's review before the
+next:
+
+| Phase | Content | State |
+|---|---|---|
+| 1 | `duckdb_history_delete`, local mode, `force` FALSE and TRUE (`DIVERGED` state, no offload until a reload), every refusal, `DUCKDB_HISTORY_ADMIN`, the request log, `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`, status counters; `duckdb_history_count` (dry run, same translation) | done 2026-11-28, MTR `history_request_local` |
+| 2 | `duckdb_history_update` with constant SET values (weights, ENUM / SET indexes) | |
+| 3 | Undo: `duckdb_history_undo`, `duckdb_history_undo_purge`, `duckdb_history_undo_retention_days` (global and session), expiry by the applier | |
+| 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | |
+
+## Phase 1 as implemented (2026-11-28)
+
+- `duckdb_history_requests.cc`: the two functions (registered at plugin init
+  with the `udf_registration` service, unregistered at deinit), a small
+  lexer that accepts only `DELETE FROM [db.]t WHERE ...` (no modifiers,
+  alias, USING, JOIN, PARTITION, ORDER BY, LIMIT, subquery, executable
+  comment or second statement), the request log
+  (`lake.__mysql.history_requests`, created when the lake opens) and the
+  INFORMATION_SCHEMA table.
+- Translation: a thread of its own opens an internal session
+  (`run_statements_as()`, `duckdb_session.cc`), sets the caller's
+  `sql_mode`, `time_zone`, `div_precision_increment`, `lc_time_names`,
+  character sets, `use_secondary_engine = FORCED` and FULL scope, then
+  assigns the caller's security context with its active roles and runs
+  `SELECT 1 FROM db.t WHERE <cond>`. The optimize hook, seeing a request on
+  its thread (`history_translating()`), captures the generator's SQL and
+  stops the statement (`history_translate_capture()`); the rows to change
+  are `SELECT t0.rowid FROM lake.db.t AS t0 WHERE <translated cond>`, and
+  the change is `DELETE FROM lake.db.t WHERE rowid IN (...)` (plus
+  `__archived_at IS NOT NULL` with force FALSE). A constant WHERE, a
+  subquery, a view or more than one table are refused there. While
+  translating, a DIVERGED copy is still accepted and FULL scope needs no
+  `DUCKDB_HISTORY_READER` (the function checks `DUCKDB_HISTORY_ADMIN`).
+- Privileges are checked twice: `DUCKDB_HISTORY_ADMIN` and DELETE (count:
+  SELECT) in the caller's session, and everything the WHERE uses by MySQL
+  itself during the translation, as the caller (MTR: a routine without
+  EXECUTE and a table without SELECT are refused with MySQL's errors).
+- `DIVERGED`: a registry state (`lake.__mysql.tables.state = 'diverged'`)
+  set when force deleted live rows; the applier keeps applying, the offload
+  refuses `diverged:db.t`, a load (resync) clears it.
 
 ## Test Plan
 

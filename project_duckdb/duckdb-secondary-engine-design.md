@@ -1128,6 +1128,11 @@ history)
       (MySQL converts both on the way out). MTR `client_charsets`.
 
 **T6. History maintenance** (added to the POC 2026-11-28)
+- [x] Phase 1 (2026-11-28): `duckdb_history_delete` and `duckdb_history_count`
+      in local mode, force and the `DIVERGED` state, the request log and
+      `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`; the WHERE translated as
+      the caller (MTR `history_request_local`).
+- [ ] Phases 2-4: `duckdb_history_update`, undo, replicated mode.
 - [ ] `duckdb_history_delete` / `duckdb_history_update` (DWL#8): loadable
       functions, WHERE required, MySQL semantics through the offload
       translator, `force`, local by default or replicated through

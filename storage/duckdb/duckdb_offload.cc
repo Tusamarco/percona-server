@@ -72,6 +72,7 @@
 #include "storage/duckdb/duckdb_binlog_reader.h"
 #include "storage/duckdb/duckdb_collation.h"
 #include "storage/duckdb/duckdb_guard.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 #include "storage/duckdb/duckdb_lake.h"
 #include "storage/duckdb/duckdb_load.h"  // history_scope_full
 #include "storage/duckdb/duckdb_registry.h"
@@ -845,6 +846,14 @@ bool optimize(THD *thd, LEX *lex) {
     reason = "written_in_transaction";
   } else {
     build(-1);
+  }
+  // A history request (DWL#8) only needs the translation: handed back, the
+  // statement never runs and is not counted as an offloaded query.
+  if (history_translating()) {
+    history_translate_capture(thd, lex, ctx->sql, reason);
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
+             "translated for a DuckDB history request");
+    return true;
   }
   // Freshness (duckdb_offload_wait_applied): the session's last commit must
   // be in DuckDB before we read it there.

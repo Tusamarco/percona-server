@@ -89,6 +89,7 @@ bool Registry::reload(duckdb_connection con, std::string *err) {
     t.stale = state != nullptr && std::string(state) == "stale";
     t.refresh_pending =
         state != nullptr && std::string(state) == "refresh_pending";
+    t.diverged = state != nullptr && std::string(state) == "diverged";
     char *renames = duckdb_value_varchar(&res, 7, r);
     t.pending_renames = renames != nullptr ? renames : "";
     duckdb_free(renames);
@@ -144,6 +145,7 @@ void Registry::add(const std::string &db, const std::string &table,
   t.retain_history = retain_history;
   t.stale = false;
   t.refresh_pending = false;
+  t.diverged = false;
   t.pending_renames.clear();
   t.pk_columns = pk_columns;
   t.weight_columns = weight_columns;
@@ -159,6 +161,7 @@ bool Registry::snapshot(const std::string &db, const std::string &table,
   state->retain_history = t->retain_history;
   state->stale = t->stale;
   state->refresh_pending = t->refresh_pending;
+  state->diverged = t->diverged;
   state->pending_renames = t->pending_renames;
   state->pk_columns = t->pk_columns;
   state->weight_columns = t->weight_columns;
@@ -178,6 +181,7 @@ std::vector<Registry::Listed> Registry::list() {
     l.state.retain_history = t.retain_history;
     l.state.stale = t.stale;
     l.state.refresh_pending = t.refresh_pending;
+    l.state.diverged = t.diverged;
     l.state.pending_renames = t.pending_renames;
     l.state.pk_columns = t.pk_columns;
     l.state.weight_columns = t.weight_columns;
@@ -234,6 +238,11 @@ void Registry::mark_stale(const std::string &db, const std::string &table) {
   if (LoadedTable *t = live(Key(db, table)); t != nullptr) t->stale = true;
 }
 
+void Registry::mark_diverged(const std::string &db, const std::string &table) {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  if (LoadedTable *t = live(Key(db, table)); t != nullptr) t->diverged = true;
+}
+
 bool Registry::rename(const std::string &db, const std::string &table,
                       const std::string &new_db, const std::string &new_table) {
   std::lock_guard<std::mutex> guard(m_mutex);
@@ -244,6 +253,7 @@ bool Registry::rename(const std::string &db, const std::string &table,
   to.retain_history = from->retain_history;
   to.stale = from->stale;
   to.refresh_pending = from->refresh_pending;
+  to.diverged = from->diverged;
   to.pending_renames = from->pending_renames;
   to.pk_columns = from->pk_columns;
   to.weight_columns = from->weight_columns;

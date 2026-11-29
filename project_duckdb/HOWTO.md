@@ -972,6 +972,52 @@ Counters: `duckdb_apply_purge_transactions` and `duckdb_apply_archived_rows`.
 To see it applied (testing): `SET GLOBAL duckdb_apply_debug_log = ON;` and the
 error log shows `... deleted=0 archived=N ...; DuckDB now L live, A archived`.
 
+### Delete archived rows (`duckdb_history_delete`, DWL-08)
+
+Archived rows exist only in the DuckDB copy: no DML reaches them. Two
+functions, available as soon as the plugin is loaded (since 2026-11-28),
+remove them with MySQL's semantics:
+
+```sql
+-- how many rows the statement would delete; nothing changes
+SELECT duckdb_history_count('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE);
+-- delete them in this server's copy
+SELECT duckdb_history_delete('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE);
+-- -> request 7: 1520 rows deleted
+```
+
+- The statement: `DELETE FROM [db.]table WHERE <condition>`, one table, no
+  alias, ORDER BY, LIMIT, subquery or second statement. A statement without
+  WHERE, or with a constant one (`WHERE 1 = 1`), is never executed.
+- The WHERE is translated by the offload translator in the caller's session
+  settings (`sql_mode`, `time_zone`, character sets) and **with the
+  caller's privileges**: collations, PAD SPACE, dates behave as in InnoDB,
+  and anything the offload cannot translate exactly is refused with its
+  reason.
+- Second argument `force`: FALSE changes archived rows only (the copy stays
+  identical to InnoDB for LIVE queries). TRUE also deletes live rows of the
+  copy: then the copy is `DIVERGED` (`INFORMATION_SCHEMA.DUCKDB_TABLES`),
+  its queries run on InnoDB (`ON`) or fail with `diverged:` (`FORCED`), and
+  `ALTER TABLE ... SECONDARY_LOAD` (resync, history kept) brings it back.
+- Local: only this server's copy changes, nothing goes to the binary log.
+  Run it on each server (replicas too, also with `super_read_only`); the
+  replicated mode is phase 4 of DWL-08.
+- Privileges: `DUCKDB_HISTORY_ADMIN` plus DELETE on the table
+  (`duckdb_history_count`: SELECT); the WHERE needs what the same SELECT
+  would need.
+- Refused inside a transaction (`BEGIN`, `autocommit = 0` with an open
+  transaction): the change is not part of it and cannot roll back with it.
+- Before it runs it waits until the binlog applier has applied the binary
+  log up to now, then runs under the applier's lock in one DuckDB
+  transaction with its record.
+- Arguments must be constants; in `SELECT ... FROM t` the request runs once.
+- Each request is recorded: `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
+  (id, mode, table, force, rows and live rows changed, who, when, the
+  statement); counters `duckdb_history_requests`,
+  `duckdb_history_request_rows`, `duckdb_history_request_failures`.
+- Not yet (DWL-08 phases 2-4): `duckdb_history_update`, undo
+  (`duckdb_history_undo`), the replicated mode.
+
 ---
 
 ## 9. Rename tables and columns, other DDL
@@ -1297,6 +1343,7 @@ stops the applier at the first change it cannot decode.
 |---|---|
 | `duckdb_enabled` | The lake is open. |
 | `duckdb_lake_path` | Lake directory in use. |
+| `duckdb_history_requests` / `duckdb_history_request_rows` / `duckdb_history_request_failures` | History requests done on this server (`duckdb_history_delete`), the rows they deleted, the requests refused or failed (since 2026-11-28, DWL-08). |
 | `duckdb_queries_running` | Offloaded queries holding a query slot now (computing in DuckDB or sending rows), since 2026-11-27. |
 | `duckdb_query_slot_waits` / `duckdb_query_slot_wait_us` | Queries that waited for a slot (`duckdb_max_concurrent_queries`) and their total wait in microseconds (since 2026-11-27). |
 | `duckdb_executor_queue_waits` / `duckdb_executor_queue_wait_us` | Calls that waited for a free executor thread (more than 1 ms), and their total wait in microseconds (since 2026-11-26). |
@@ -1358,9 +1405,9 @@ such a CHAR value then misses them).
   the copy is refreshed and the partition's rows are gone. Purge the
   partition first (`DELETE ... PARTITION (p)` in a tagged transaction), then
   drop it (TUTORIAL.md section 8).
-- Archived rows cannot be changed or removed yet (only by unloading the
-  whole history copy). `duckdb_history_delete` / `duckdb_history_update`
-  are designed and pending (DWL-08).
+- Archived rows can be deleted (`duckdb_history_delete`, local mode, since
+  2026-11-28) but not yet updated, undone or deleted on every server at
+  once (DWL-08 phases 2-4).
 - The lake file does not shrink by itself: DuckDB reuses the space of
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all

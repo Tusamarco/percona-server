@@ -26,6 +26,7 @@
 #include "mysql/service_srv_session.h"
 #include "mysql/service_srv_session_info.h"
 #include "mysql/strings/m_ctype.h"
+#include "sql/auth/auth_common.h"  // List_of_auth_id_refs
 #include "sql/auth/sql_security_ctx.h"
 #include "sql/sql_audit.h"  // mysql_audit_enable_auditing
 #include "sql/sql_class.h"
@@ -166,6 +167,56 @@ bool run_internal_statements(const std::vector<std::string> &statements,
   for (const std::string &sql : statements) {
     if (failed) break;
     failed = run_one(session, sql, err, sql_errno);
+  }
+  register_internal(thd, false);
+  srv_session_close(session);
+  return failed;
+}
+
+bool run_statements_as(const std::vector<std::string> &setup,
+                       const std::string &query, const Security_context *as,
+                       std::string *err, unsigned *sql_errno) {
+  *sql_errno = 0;
+  if (!srv_session_server_is_available()) {
+    *err = "the server cannot run internal statements now";
+    return true;
+  }
+  Srv_session *session = srv_session_open(nullptr, nullptr);
+  if (session == nullptr) {
+    *err = "cannot open an internal session";
+    return true;
+  }
+  THD *thd = srv_session_info_get_thd(session);
+  thd->security_context()->skip_grants();
+  mysql_audit_enable_auditing(thd);
+  bool failed = false;
+  try {
+    register_internal(thd, true);
+  } catch (...) {
+    *err = "cannot register the internal session";
+    failed = true;
+  }
+  if (!failed)
+    failed = run_one(session, "SET SESSION sql_log_bin = 0", err, sql_errno);
+  for (const std::string &sql : setup) {
+    if (failed) break;
+    failed = run_one(session, sql, err, sql_errno);
+  }
+  if (!failed) {
+    // The client's account and its active roles for the query. The session
+    // must keep its own context object (the server checks it), so the
+    // client's is assigned into it (destroy, then a copy: no longer the
+    // skip-grants user); the session is closed right after.
+    Security_context *sctx = thd->security_context();
+    *sctx = *as;
+    Security_context *src = const_cast<Security_context *>(as);
+    if (List_of_auth_id_refs *roles = src->get_active_roles();
+        roles != nullptr) {
+      for (const auto &role : *roles)
+        sctx->activate_role(role.first, role.second, false);
+    }
+    sctx->checkout_access_maps();
+    failed = run_one(session, query, err, sql_errno);
   }
   register_internal(thd, false);
   srv_session_close(session);

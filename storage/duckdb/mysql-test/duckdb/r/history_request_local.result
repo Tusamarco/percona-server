@@ -1,0 +1,169 @@
+call mtr.add_suppression("Plugin duckdb reported: 'history request .* live rows");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+CREATE TABLE h (id INT PRIMARY KEY, c VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, d DATE)
+SECONDARY_ENGINE = duckdb SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO h VALUES (1, 'b', '2019-05-01'), (2, 'B', '2019-06-01'), (3, 'b ', '2019-07-01'),
+(4, 'bé', '2021-01-01'), (5, 'b', '2022-01-01'), (6, 'y', '2023-01-01');
+ALTER TABLE h SECONDARY_LOAD;
+# InnoDB's answer, before the purge: utf8mb4_0900_ai_ci is NO PAD, so
+# 'b' = 'B' but not 'b ' or 'bé'
+SELECT id FROM h WHERE c = 'b' AND id <= 4 ORDER BY id;
+id
+1
+2
+# purge ids 1-4: archived in the copy, gone from InnoDB
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM h WHERE id <= 4;
+SET gtid_next = 'AUTOMATIC';
+# dry run: the same rows among the archived ones (the live id 5 only
+# with force TRUE)
+SELECT duckdb_history_count('DELETE FROM h WHERE c = ''b''', FALSE) AS archived;
+archived
+2
+SELECT duckdb_history_count('DELETE FROM test.h WHERE c = ''b''', TRUE) AS with_live;
+with_live
+3
+SELECT duckdb_history_count('DELETE FROM h WHERE d < ''2020-01-01'' AND c <> ''b ''', FALSE) AS by_date;
+by_date
+2
+# delete archived rows: nothing in the binary log
+SELECT duckdb_history_delete('DELETE FROM h WHERE d < ''2020-01-01'' AND c <> ''b ''', FALSE) AS result;
+result
+request 1: 2 rows deleted
+binlog_unchanged
+1
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, c, d FROM h ORDER BY id;
+id	c	d
+3	b 	2019-07-01
+4	bé	2021-01-01
+5	b	2022-01-01
+6	y	2023-01-01
+SET SESSION duckdb_history_scope = LIVE;
+SELECT id, c, d FROM h ORDER BY id;
+id	c	d
+5	b	2022-01-01
+6	y	2023-01-01
+SET SESSION use_secondary_engine = OFF;
+SELECT id, c, d FROM h ORDER BY id;
+id	c	d
+5	b	2022-01-01
+6	y	2023-01-01
+SET SESSION use_secondary_engine = ON;
+# refusals: nothing changed
+SELECT duckdb_history_delete('DELETE FROM h', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; the statement has no WHERE clause: a statement without WHERE is never executed
+SELECT duckdb_history_delete('DELETE FROM h WHERE 1 = 1', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; the WHERE clause cannot be translated exactly (constant_where)
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0 ORDER BY id', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; ORDER BY and LIMIT are not accepted
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0 LIMIT 1', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; ORDER BY and LIMIT are not accepted
+SELECT duckdb_history_delete('DELETE FROM h USING h WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; only one table, without alias, USING, JOIN or PARTITION, is accepted
+SELECT duckdb_history_delete('DELETE FROM h WHERE id IN (SELECT 1)', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; subqueries are not accepted in the WHERE clause
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0; DROP TABLE h', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; only one statement is accepted
+SELECT duckdb_history_delete('UPDATE h SET c = 1 WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; the statement must be a DELETE
+SELECT duckdb_history_delete('DELETE FROM h WHERE nosuch > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; Unknown column 'nosuch' in 'where clause' (error 1054)
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0');
+ERROR HY000: Can't initialize function 'duckdb_history_delete'; duckdb_history_delete(statement, force): two arguments
+CREATE TABLE plain (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb;
+INSERT INTO plain VALUES (1);
+SELECT duckdb_history_delete('DELETE FROM plain WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; Table has not been loaded (error 3877)
+ALTER TABLE plain SECONDARY_LOAD;
+# a table without history: nothing to change with force FALSE
+SELECT duckdb_history_delete('DELETE FROM plain WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; test.plain does not keep history: with force FALSE there is nothing to change
+SELECT duckdb_history_delete(CONCAT('DELETE FROM plain WHERE id = ', id), FALSE) FROM plain;
+ERROR HY000: Can't initialize function 'duckdb_history_delete'; duckdb_history_delete: the arguments must be constants
+BEGIN;
+SELECT COUNT(*) FROM plain;
+COUNT(*)
+1
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; not accepted inside a transaction: the change would not be part of it and could not roll back with it
+COMMIT;
+CREATE USER nohist@localhost;
+GRANT SELECT, DELETE ON test.* TO nohist@localhost;
+SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; the DUCKDB_HISTORY_ADMIN privilege is required
+# the WHERE runs with the caller's privileges, not the plugin's
+# (MTR opens the test database to every account: another one here)
+CREATE DATABASE privdb;
+CREATE FUNCTION privdb.f_one() RETURNS INT DETERMINISTIC RETURN 1;
+CREATE TABLE privdb.p (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb;
+INSERT INTO privdb.p VALUES (1);
+ALTER TABLE privdb.p SECONDARY_LOAD;
+CREATE USER hadmin@localhost;
+GRANT DUCKDB_HISTORY_ADMIN ON *.* TO hadmin@localhost;
+# a function the caller may not execute
+SELECT duckdb_history_count('DELETE FROM h WHERE id = privdb.f_one()', FALSE);
+ERROR HY000: duckdb_history_count UDF failed; execute command denied to user 'hadmin'@'localhost' for routine 'privdb.f_one' (error 1370)
+# a table the caller may not read
+SELECT duckdb_history_count('DELETE FROM privdb.p WHERE id > 0', TRUE);
+ERROR HY000: duckdb_history_count UDF failed; SELECT command denied to user 'hadmin'@'localhost' for table 'p' (error 1142)
+DROP USER hadmin@localhost;
+DROP DATABASE privdb;
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT COUNT(*) FROM h;
+COUNT(*)
+4
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# force TRUE on a live row: the copy differs from InnoDB (DIVERGED)
+SELECT duckdb_history_delete('DELETE FROM h WHERE id = 5', TRUE) AS result;
+result
+request 2: 1 rows deleted (1 live rows: the copy is DIVERGED until it is loaded again)
+SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
+STATE
+DIVERGED
+SET SESSION use_secondary_engine = FORCED;
+SELECT COUNT(*) FROM h;
+ERROR HY000: the DuckDB secondary engine cannot run this query: diverged:test.h
+SET SESSION use_secondary_engine = ON;
+SELECT COUNT(*) FROM h;
+COUNT(*)
+2
+# a request on a DIVERGED copy still works (archived rows)
+SELECT duckdb_history_count('DELETE FROM h WHERE id > 0', FALSE) AS archived_left;
+archived_left
+2
+# a reload (resync of the live rows) brings it back
+ALTER TABLE h SECONDARY_LOAD;
+Warnings:
+Warning	3877	the live rows of test.h are replaced with the InnoDB rows and its archived rows are kept; purges in a binary log range the applier did not read cannot be recovered
+SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
+STATE
+LOADED
+SET SESSION use_secondary_engine = FORCED;
+SELECT id, c, d FROM h ORDER BY id;
+id	c	d
+5	b	2022-01-01
+6	y	2023-01-01
+SET SESSION duckdb_history_scope = FULL;
+SELECT id, c, d FROM h ORDER BY id;
+id	c	d
+3	b 	2019-07-01
+4	bé	2021-01-01
+5	b	2022-01-01
+6	y	2023-01-01
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# the request log
+SELECT ID, MODE, KIND, TABLE_SCHEMA, TABLE_NAME, FORCE_LIVE, ROWS_CHANGED,
+LIVE_ROWS_CHANGED, STATE, REQUESTED_BY, REQUESTED_AT, STATEMENT
+FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
+ID	MODE	KIND	TABLE_SCHEMA	TABLE_NAME	FORCE_LIVE	ROWS_CHANGED	LIVE_ROWS_CHANGED	STATE	REQUESTED_BY	REQUESTED_AT	STATEMENT
+1	local	DELETE	test	h	NO	2	0	done	root@localhost	<time>	DELETE FROM h WHERE d < '2020-01-01' AND c <> 'b '
+2	local	DELETE	test	h	YES	1	1	done	root@localhost	<time>	DELETE FROM h WHERE id = 5
+requests	rows_deleted	failures
+2	3	13
+DROP USER nohist@localhost;
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE h SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE h, plain;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;

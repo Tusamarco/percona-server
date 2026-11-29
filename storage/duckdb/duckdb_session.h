@@ -20,6 +20,7 @@
 #include <vector>
 
 class THD;
+class Security_context;
 
 namespace duckdb_se {
 
@@ -54,6 +55,18 @@ void session_thread_end(bool attached);
   the first error. true on error; *sql_errno gets the MySQL error number (0
   if the statement did not run).
 */
+/**
+  Runs setup statements as run_internal_statements() does, then `query`
+  with the privileges of `as` (the security context of a client session,
+  with its active roles): whatever `query` reads or calls is checked
+  against that account, not the internal one (DWL#8: a history request's
+  WHERE comes from the user). The client session must not change while
+  this runs (its thread waits). true on error.
+*/
+bool run_statements_as(const std::vector<std::string> &setup,
+                       const std::string &query, const Security_context *as,
+                       std::string *err, unsigned *sql_errno);
+
 bool run_internal_statements(const std::vector<std::string> &statements,
                              std::string *err, unsigned *sql_errno);
 

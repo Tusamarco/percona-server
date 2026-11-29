@@ -108,6 +108,7 @@ int fill_rows(THD *thd, TABLE *table) {
           l.state.stale             ? "STALE"
           : refreshing              ? "REFRESHING"
           : l.state.refresh_pending ? "REFRESH_PENDING"
+          : l.state.diverged        ? "DIVERGED"
                                     : "LOADED");
     store(table, RETAIN_HISTORY, l.state.retain_history ? "YES" : "NO");
     store_or_null(table, PRIMARY_KEY, list_text(l.state.pk_columns));

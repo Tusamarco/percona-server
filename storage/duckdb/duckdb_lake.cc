@@ -39,6 +39,7 @@
 #include "storage/duckdb/duckdb_log.h"
 #include "storage/duckdb/duckdb_types.h"  // quote_ident
 #include "storage/duckdb/duckdb_registry.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 
 extern "C" {
 int32_t duckdb_extension_core_functions_describe(duckdb_extension_descriptor *);
@@ -421,6 +422,7 @@ bool Lake::open_duckdb(const std::string &lake, const std::string &tmp,
       run("CREATE SCHEMA IF NOT EXISTS lake.__mysql", &msg) ||
       run(Registry::create_table_sql(), &msg) ||
       run_all(Registry::migration_sql(), &msg) ||
+      run(history_requests_create_sql(), &msg) ||
       run(applied_position_create_sql(), &msg) ||
       // From now on DuckDB can read and write files only inside the lake
       // directory and cannot reach the network. The lake directory holds

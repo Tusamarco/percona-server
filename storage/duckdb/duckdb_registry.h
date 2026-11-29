@@ -60,6 +60,11 @@ struct LoadedTable {
   bool refresh_pending{false};
   /** Column renames for that refresh (encode_renames()). */
   std::string pending_renames;
+  /**
+    duckdb_history_delete with force changed live rows (DWL#8): the copy is
+    applied but differs from InnoDB, so it is not offloaded until a reload.
+  */
+  bool diverged{false};
   /** Primary key column names (\x1f separated); empty for copies loaded
       before step 3b until the applier records it. */
   std::string pk_columns;
@@ -96,6 +101,8 @@ struct TableState {
   bool retain_history{false};
   bool stale{false};
   bool refresh_pending{false};
+  /** Live rows changed by a history request (DWL#8): no offload. */
+  bool diverged{false};
   std::string pending_renames;
   std::string pk_columns;
   std::string weight_columns;
@@ -163,6 +170,8 @@ class Registry {
   */
   std::vector<std::string> forget_old_log_positions(const BinlogPos &end);
   void mark_stale(const std::string &db, const std::string &table);
+  /** The copy differs from InnoDB (DWL#8, force); cleared by a reload. */
+  void mark_diverged(const std::string &db, const std::string &table);
   void mark_refresh_pending(const std::string &db, const std::string &table,
                             const std::string &pending_renames);
   /**
