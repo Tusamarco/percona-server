@@ -2432,7 +2432,7 @@
       "id": 39,
       "type": "timeseries",
       "title": "History",
-      "description": "Deletes in transactions tagged duckdb_avoid_purge become archived rows in DuckDB; duckdb_history_delete removes archived rows on request (DWL-08).",
+      "description": "Deletes in transactions tagged duckdb_avoid_purge become archived rows in DuckDB; duckdb_history_delete / _update change archived rows on request (DWL-08).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2468,7 +2468,7 @@
             "uid": "${datasource}"
           },
           "expr": "sum(rate(mysql_global_status_duckdb_history_request_rows{service_name=~\"$service_name\"}[$__rate_interval]))",
-          "legendFormat": "archived rows deleted (duckdb_history_delete)",
+          "legendFormat": "archived rows changed (duckdb_history_delete / _update)",
           "refId": "C"
         },
         {

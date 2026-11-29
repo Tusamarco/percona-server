@@ -1,0 +1,121 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#8 phase 2 (2026-11-29): duckdb_history_update on archived rows, local
+# mode. The new values are stored as a load stores them: compared with an
+# InnoDB table holding the same values (a _ci string and its weight, ENUM
+# and its index, CHAR with trailing spaces, DECIMAL, DATE, TIME, TIMESTAMP
+# in a session time zone, NULL). Refusals; force TRUE on a live row.
+--source ../include/have_duckdb.inc
+call mtr.add_suppression("Plugin duckdb reported: 'history request .* live rows");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+--connect (con_h, localhost, root,,test)
+SET SESSION time_zone = '+02:00';
+
+CREATE TABLE h (id INT PRIMARY KEY, flag TINYINT NOT NULL DEFAULT 0,
+  note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, status ENUM('new','old','gone'),
+  c CHAR(5), amount DECIMAL(10,2), d DATE, t TIME, ts TIMESTAMP NULL,
+  g INT AS (id * 2) VIRTUAL)
+  SECONDARY_ENGINE = duckdb SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO h (id, flag, note, status, c, amount, d, t, ts) VALUES
+  (1, 0, 'a', 'new', 'x', 1.00, '2019-01-01', '01:00:00', '2019-01-01 00:00:00'),
+  (2, 0, 'b', 'new', 'y', 2.00, '2019-02-01', '02:00:00', '2019-02-01 00:00:00'),
+  (3, 0, 'c', 'old', 'z', 3.00, '2019-03-01', '03:00:00', '2019-03-01 00:00:00'),
+  (4, 0, 'd', 'new', 'w', 4.00, '2023-01-01', '04:00:00', '2023-01-01 00:00:00');
+ALTER TABLE h SECONDARY_LOAD;
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM h WHERE id <= 3;
+SET gtid_next = 'AUTOMATIC';
+--source ../include/wait_applier.inc
+
+--echo # the rows the update would change (dry run with an UPDATE)
+SELECT duckdb_history_count('UPDATE h SET flag = 1 WHERE d < ''2020-01-01'' AND id <> 3', FALSE) AS would_update;
+
+--echo # update two archived rows
+SELECT duckdb_history_update('UPDATE h SET flag = 1, note = ''Obsolète'', status = ''gone'', c = ''ab  '', amount = 12.5, d = ''2020-02-29'', t = ''-12:34:56'', ts = ''2021-06-01 10:00:00'' WHERE d < ''2020-01-01'' AND id <> 3', FALSE) AS result;
+SELECT duckdb_history_update('UPDATE test.h SET note = NULL, ts = NULL WHERE id = 3', FALSE) AS result;
+
+--echo # InnoDB storing the same values: the reference
+CREATE TABLE ref (id INT PRIMARY KEY, flag TINYINT NOT NULL DEFAULT 0,
+  note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, status ENUM('new','old','gone'),
+  c CHAR(5), amount DECIMAL(10,2), d DATE, t TIME, ts TIMESTAMP NULL, g INT AS (id * 2) VIRTUAL);
+INSERT INTO ref (id, flag, note, status, c, amount, d, t, ts) VALUES
+  (1, 1, 'Obsolète', 'gone', 'ab  ', 12.5, '2020-02-29', '-12:34:56', '2021-06-01 10:00:00'),
+  (2, 1, 'Obsolète', 'gone', 'ab  ', 12.5, '2020-02-29', '-12:34:56', '2021-06-01 10:00:00'),
+  (3, 0, NULL, 'old', 'z', 3.00, '2019-03-01', '03:00:00', NULL);
+SELECT id, flag, note, status, status + 0 AS idx, CONCAT('[', c, ']') AS c, amount, d, t, ts, g FROM ref ORDER BY id;
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, status, status + 0 AS idx, CONCAT('[', c, ']') AS c, amount, d, t, ts, g FROM h WHERE id <= 3 ORDER BY id;
+--echo # the weight and the ENUM index were updated with the value
+SELECT id FROM h WHERE note = 'obsolete' ORDER BY id;
+SELECT status, COUNT(*) FROM h GROUP BY status ORDER BY status;
+--echo # the timestamp in another session time zone
+SET SESSION time_zone = '+00:00';
+SELECT id, ts FROM h WHERE id <= 2 ORDER BY id;
+SET SESSION time_zone = '+02:00';
+SET SESSION duckdb_history_scope = LIVE;
+SELECT id, flag, note, status FROM h ORDER BY id;
+SET SESSION use_secondary_engine = ON;
+
+--echo # refusals
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET id = 9 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET nosuch = 1 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = id WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = 1000 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = NULL WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET g = 1 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = 1, flag = 2 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET h.flag = 1 WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('UPDATE h SET flag = (SELECT 1) WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_update('DELETE FROM h WHERE id = 1', FALSE);
+--error ER_UDF_ERROR
+SELECT duckdb_history_delete('UPDATE h SET flag = 1 WHERE id = 1', FALSE);
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag FROM h WHERE id <= 3 ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+
+--echo # force TRUE on a live row: DIVERGED until a reload
+SELECT duckdb_history_update('UPDATE h SET flag = 7 WHERE id = 4', TRUE) AS result;
+SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
+ALTER TABLE h SECONDARY_LOAD;
+SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
+SET SESSION use_secondary_engine = FORCED;
+SELECT id, flag FROM h ORDER BY id;
+SET SESSION use_secondary_engine = ON;
+
+--replace_column 3 <time>
+SELECT ID, KIND, REQUESTED_AT, ROWS_CHANGED, LIVE_ROWS_CHANGED, STATEMENT
+  FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
+
+--disconnect con_h
+--connection default
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE h SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE h, ref;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;
+--source ../include/cleanup.inc

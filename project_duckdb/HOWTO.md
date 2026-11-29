@@ -972,39 +972,53 @@ Counters: `duckdb_apply_purge_transactions` and `duckdb_apply_archived_rows`.
 To see it applied (testing): `SET GLOBAL duckdb_apply_debug_log = ON;` and the
 error log shows `... deleted=0 archived=N ...; DuckDB now L live, A archived`.
 
-### Delete archived rows (`duckdb_history_delete`, DWL-08)
+### Delete or update archived rows (`duckdb_history_delete`, `duckdb_history_update`, DWL-08)
 
-Archived rows exist only in the DuckDB copy: no DML reaches them. Two
-functions, available as soon as the plugin is loaded (since 2026-11-28),
-remove them with MySQL's semantics:
+Archived rows exist only in the DuckDB copy: no DML reaches them. Three
+functions, available as soon as the plugin is loaded (delete and count
+since 2026-11-28, update since 2026-11-29), change them with MySQL's
+semantics:
 
 ```sql
--- how many rows the statement would delete; nothing changes
+-- how many rows a DELETE or UPDATE would change; nothing changes
 SELECT duckdb_history_count('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE);
 -- delete them in this server's copy
 SELECT duckdb_history_delete('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE);
 -- -> request 7: 1520 rows deleted
+-- correct a historical flag
+SELECT duckdb_history_update('UPDATE shop.orders_h SET obsolete = 1, note = ''migrated'' WHERE created_at < ''2021-01-01''', FALSE);
+-- -> request 8: 4310 rows updated
 ```
 
-- The statement: `DELETE FROM [db.]table WHERE <condition>`, one table, no
-  alias, ORDER BY, LIMIT, subquery or second statement. A statement without
-  WHERE, or with a constant one (`WHERE 1 = 1`), is never executed.
+- The statements: `DELETE FROM [db.]table WHERE <condition>` and
+  `UPDATE [db.]table SET col = <value> [, ...] WHERE <condition>`, one
+  table, no alias, ORDER BY, LIMIT, subquery or second statement. A
+  statement without WHERE, or with a constant one (`WHERE 1 = 1`), is never
+  executed.
+- UPDATE values are constants (`SET flag = 1`, `SET note = 'x'`, `SET d =
+  '2020-02-29'`, `SET c = NULL`), not expressions of the row (`SET a = b`).
+  Each value is converted as MySQL converts it into the column and stored
+  exactly as a load stores it (collation weight, ENUM / SET index, CHAR
+  without trailing spaces, TIMESTAMP in the session time zone, TIME,
+  DECIMAL). A value MySQL would only accept with a warning (out of range,
+  truncated, NULL in a NOT NULL column) is refused. The primary key and
+  generated columns cannot be set; each column once.
 - The WHERE is translated by the offload translator in the caller's session
   settings (`sql_mode`, `time_zone`, character sets) and **with the
   caller's privileges**: collations, PAD SPACE, dates behave as in InnoDB,
   and anything the offload cannot translate exactly is refused with its
   reason.
 - Second argument `force`: FALSE changes archived rows only (the copy stays
-  identical to InnoDB for LIVE queries). TRUE also deletes live rows of the
+  identical to InnoDB for LIVE queries). TRUE also changes live rows of the
   copy: then the copy is `DIVERGED` (`INFORMATION_SCHEMA.DUCKDB_TABLES`),
   its queries run on InnoDB (`ON`) or fail with `diverged:` (`FORCED`), and
   `ALTER TABLE ... SECONDARY_LOAD` (resync, history kept) brings it back.
 - Local: only this server's copy changes, nothing goes to the binary log.
   Run it on each server (replicas too, also with `super_read_only`); the
   replicated mode is phase 4 of DWL-08.
-- Privileges: `DUCKDB_HISTORY_ADMIN` plus DELETE on the table
-  (`duckdb_history_count`: SELECT); the WHERE needs what the same SELECT
-  would need.
+- Privileges: `DUCKDB_HISTORY_ADMIN` plus DELETE (`duckdb_history_delete`)
+  or UPDATE (`duckdb_history_update`) on the table (`duckdb_history_count`:
+  SELECT); the WHERE and the values need what the same SELECT would need.
 - Refused inside a transaction (`BEGIN`, `autocommit = 0` with an open
   transaction): the change is not part of it and cannot roll back with it.
 - Before it runs it waits until the binlog applier has applied the binary
@@ -1015,8 +1029,8 @@ SELECT duckdb_history_delete('DELETE FROM shop.orders_h WHERE created_at < ''202
   (id, mode, table, force, rows and live rows changed, who, when, the
   statement); counters `duckdb_history_requests`,
   `duckdb_history_request_rows`, `duckdb_history_request_failures`.
-- Not yet (DWL-08 phases 2-4): `duckdb_history_update`, undo
-  (`duckdb_history_undo`), the replicated mode.
+- Not yet (DWL-08 phases 3-4): undo (`duckdb_history_undo`), the
+  replicated mode.
 
 ---
 
@@ -1133,10 +1147,10 @@ SELECT ID, KIND, TABLE_SCHEMA, TABLE_NAME, FORCE_LIVE, ROWS_CHANGED,
   FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
 ```
 
-One row per `duckdb_history_delete` applied on this server (section 8),
-from `lake.__mysql.history_requests`: `MODE` (`local`), `KIND`
-(`DELETE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
-`LIVE_ROWS_CHANGED` (live rows deleted with force: the copy became
+One row per `duckdb_history_delete` / `duckdb_history_update` applied on
+this server (section 8), from `lake.__mysql.history_requests`: `MODE`
+(`local`), `KIND` (`DELETE`, `UPDATE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
+`LIVE_ROWS_CHANGED` (live rows changed with force: the copy became
 `DIVERGED`), `STATE` (`done`), `REQUESTED_BY` (user@host), `REQUESTED_AT`,
 `STATEMENT` (as written). Needs the PROCESS privilege, like
 `DUCKDB_TABLES`.
@@ -1330,10 +1344,12 @@ Test helpers (progress you can watch, clean stop): `duckdb_test_helpers.sql`.
 
 Privileges registered by the plugin: `DUCKDB_HISTORY_READER` (needed for
 `duckdb_history_scope = FULL`) and `DUCKDB_HISTORY_ADMIN` (needed for
-`duckdb_history_delete` / `duckdb_history_count`, section 8).
+`duckdb_history_delete` / `duckdb_history_update` / `duckdb_history_count`,
+section 8).
 
 Functions registered by the plugin (available while it is loaded, in every
-database): `duckdb_history_delete(statement, force)` and
+database): `duckdb_history_delete(statement, force)`,
+`duckdb_history_update(statement, force)` and
 `duckdb_history_count(statement, force)` (section 8).
 
 Server variables the plugin depends on: `log_bin`, `binlog_format=ROW`,
@@ -1364,7 +1380,7 @@ stops the applier at the first change it cannot decode.
 |---|---|
 | `duckdb_enabled` | The lake is open. |
 | `duckdb_lake_path` | Lake directory in use. |
-| `duckdb_history_requests` / `duckdb_history_request_rows` / `duckdb_history_request_failures` | History requests done on this server (`duckdb_history_delete`), the rows they deleted, the requests refused or failed (since 2026-11-28, DWL-08). |
+| `duckdb_history_requests` / `duckdb_history_request_rows` / `duckdb_history_request_failures` | History requests done on this server (`duckdb_history_delete`, `duckdb_history_update`), the rows they changed, the requests refused or failed (since 2026-11-28, DWL-08). |
 | `duckdb_queries_running` | Offloaded queries holding a query slot now (computing in DuckDB or sending rows), since 2026-11-27. |
 | `duckdb_query_slot_waits` / `duckdb_query_slot_wait_us` | Queries that waited for a slot (`duckdb_max_concurrent_queries`) and their total wait in microseconds (since 2026-11-27). |
 | `duckdb_executor_queue_waits` / `duckdb_executor_queue_wait_us` | Calls that waited for a free executor thread (more than 1 ms), and their total wait in microseconds (since 2026-11-26). |
@@ -1426,9 +1442,9 @@ such a CHAR value then misses them).
   the copy is refreshed and the partition's rows are gone. Purge the
   partition first (`DELETE ... PARTITION (p)` in a tagged transaction), then
   drop it (TUTORIAL.md section 8).
-- Archived rows can be deleted (`duckdb_history_delete`, local mode, since
-  2026-11-28) but not yet updated, undone or deleted on every server at
-  once (DWL-08 phases 2-4).
+- Archived rows can be deleted and updated (`duckdb_history_delete`,
+  `duckdb_history_update` with constant values, local mode) but not yet
+  undone or changed on every server at once (DWL-08 phases 3-4).
 - The lake file does not shrink by itself: DuckDB reuses the space of
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all

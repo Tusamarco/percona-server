@@ -591,7 +591,8 @@ UPDATE readings SET value = 0 WHERE id = 5000;   -- error: FULL is a read scope
 SET SESSION duckdb_history_scope = LIVE;
 ```
 
-Updating an archived row is not possible: archived rows are history.
+A plain UPDATE never reaches archived rows: they are history. To correct
+them, see 7.3.
 
 ### 7.3 Remove obsolete history
 
@@ -613,18 +614,23 @@ SET SESSION use_secondary_engine = ON, duckdb_history_scope = FULL;
 SELECT COUNT(*), MIN(read_at) FROM readings;                -- history now starts on Jan 15
 SET SESSION duckdb_history_scope = LIVE;
 
-SELECT ID, ROWS_CHANGED, REQUESTED_BY, STATEMENT
+-- correct archived values (constants only)
+SELECT duckdb_history_update('UPDATE readings SET value = 0 WHERE read_at < ''2024-01-20'' AND value < 0', FALSE);
+
+SELECT ID, KIND, ROWS_CHANGED, REQUESTED_BY, STATEMENT
   FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS;
 ```
 
 - `FALSE` is `force`: only archived rows. With `TRUE` the live rows that
-  match are deleted from the copy too; InnoDB still has them, so the copy is
+  match are changed in the copy too; InnoDB still has them, so the copy is
   marked `DIVERGED` and its queries run on InnoDB until you load it again
   (`ALTER TABLE readings SECONDARY_LOAD`).
 - The change is made only on this server and is not in the binary log: run
   the same call on each replica.
 - A statement without WHERE is never run; ORDER BY, LIMIT, joins and
   subqueries are refused; inside an open transaction the call is refused.
+- UPDATE takes constant values and converts them as MySQL would; a value
+  that does not fit the column exactly is refused.
 
 ---
 

@@ -408,12 +408,12 @@ panels += [
     timeseries("History", [
         target(f"sum({rate('duckdb_apply_archived_rows')})", "rows archived"),
         target(f"sum({rate('duckdb_apply_purge_transactions')})", "purge transactions"),
-        target(f"sum({rate('duckdb_history_request_rows')})", "archived rows deleted (duckdb_history_delete)"),
+        target(f"sum({rate('duckdb_history_request_rows')})", "archived rows changed (duckdb_history_delete / _update)"),
         target(f"sum({rate('duckdb_history_request_failures')})", "history requests refused")],
         0, y, unit="ops",
         desc="Deletes in transactions tagged duckdb_avoid_purge become "
-             "archived rows in DuckDB; duckdb_history_delete removes "
-             "archived rows on request (DWL-08)."),
+             "archived rows in DuckDB; duckdb_history_delete / _update "
+             "change archived rows on request (DWL-08)."),
     timeseries("DDL handled by the applier", [
         target(f"sum(increase({gs('duckdb_apply_ddl_refreshes')}[$__interval]))", "refreshes"),
         target(f"sum(increase({gs('duckdb_apply_ddl_renames')}[$__interval]))", "renames"),

@@ -366,6 +366,7 @@ SET gtid_next = 'AUTOMATIC';
 -- We remove obsolete history (archived rows only) from this server's copy
 -- (requires DUCKDB_HISTORY_ADMIN; DWL#8)
 SELECT duckdb_history_delete('DELETE FROM orders WHERE created_at < ''2020-01-01''', FALSE);
+SELECT duckdb_history_update('UPDATE orders SET obsolete = 1 WHERE created_at < ''2021-01-01''', FALSE);
 ```
 
 Configuration file:
@@ -634,7 +635,7 @@ With history retention, DuckDB is no longer a disposable copy: it holds the only
 - Backup: Percona XtraBackup must capture the lake file `repository.duckdb` with its WAL (the applied position is inside it) consistently with InnoDB. Today: copy both with mysqld stopped, or with `duckdb_enable = OFF` (the plugin closes the lake, DuckDB checkpoints it), then ON again (the applier resumes from the applied position stored in the file).
 - Replicas: a new replica built from a backup needs the DuckDB history too; it cannot be rebuilt from binlogs that have been purged. The avoid-purge tag replicates, so a replica's applier archives the same rows.
 - DDL (since DWL#4 step 4d, `HTON_SECONDARY_ENGINE_SUPPORTS_DDL`): ALTER, TRUNCATE, partition DDL and RENAME TABLE are allowed; the applier refreshes the copy keeping the archived rows (converted to new column types; ENUM / SET indexes recomputed with the new definition) and follows renames. DROP TABLE and `SECONDARY_ENGINE = NULL` keep the history in the lake and mark it stale. SECONDARY_LOAD reattaches a stale copy (strict structure check, every difference reported); `adopt_history_from` gives it to a table with another name (DWL#3).
-- Unload: discarding history (SECONDARY_UNLOAD of a history table, or removing a stale copy) requires `SET SESSION duckdb_unload_history_confirm = ON`, because it destroys data that exists nowhere else. Lake data is never deleted implicitly; archived rows are deleted only on request, with `duckdb_history_delete` (DWL#8: `DUCKDB_HISTORY_ADMIN`, WHERE required, one server at a time, recorded in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`).
+- Unload: discarding history (SECONDARY_UNLOAD of a history table, or removing a stale copy) requires `SET SESSION duckdb_unload_history_confirm = ON`, because it destroys data that exists nowhere else. Lake data is never deleted implicitly; archived rows are deleted or changed only on request, with `duckdb_history_delete` / `duckdb_history_update` (DWL#8: `DUCKDB_HISTORY_ADMIN`, WHERE required, one server at a time, recorded in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`).
 - Binlog retention: if binlog files are purged before the applier has read them, the copy has a gap. The plugin cannot block binlog purge without core changes, so it detects the gap, names the affected tables and stops (`duckdb_apply_gap_action=STOP`) or continues at the first available binary log; the tables are reloaded and `duckdb_apply_start_position` restarts the applier.
 
 ### History maintenance (DWL#8, in progress, part of the POC)
@@ -642,8 +643,9 @@ With history retention, DuckDB is no longer a disposable copy: it holds the only
 Archived rows can be changed only by the plugin: InnoDB does not have them.
 Design agreed 2026-11-28 (DWL-08). Phase 1 done 2026-11-28:
 `duckdb_history_delete` and `duckdb_history_count` in local mode, force and
-the `DIVERGED` state, the request log; update, undo and the replicated mode
-follow.
+the `DIVERGED` state, the request log. Phase 2 done 2026-11-29:
+`duckdb_history_update` with constant values stored as a load stores
+them. Undo and the replicated mode follow.
 
 - Two loadable functions registered by the plugin, available as soon as
   it is loaded, in every database: `SELECT duckdb_history_delete('DELETE
@@ -730,7 +732,7 @@ Features:
 
 Also in the POC: build integration (Build and source integration), all variables except encryption, startup sequence and location checks, `duckdb_enable`, status variables for lag and offload.
 
-6. History maintenance (in progress, DWL#8; phase 1 done): `duckdb_history_delete` /
+6. History maintenance (in progress, DWL#8; phases 1-2 done): `duckdb_history_delete` /
    `duckdb_history_update`, local by default or replicated, with undo.
 
 Out of the POC: encryption, `binlog_encryption`, DROP PARTITION as purge, the separate `orders_history` name, XtraBackup integration, compaction scheduling, write-and-read statements under FULL (rejected). Added to the POC during development: the freshness wait (`duckdb_offload_wait_applied`), DDL on loaded and history tables (refresh with archived rows kept), weight columns for every collation, the types YEAR / BIT / TIME / ENUM / SET, exact decimal division, `duckdb_offload_min_rows`, lake relocation, `INFORMATION_SCHEMA.DUCKDB_TABLES`, foreign keys.
@@ -1139,7 +1141,10 @@ history)
       in local mode, force and the `DIVERGED` state, the request log and
       `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`; the WHERE translated as
       the caller (MTR `history_request_local`).
-- [ ] Phases 2-4: `duckdb_history_update`, undo, replicated mode.
+- [x] Phase 2 (2026-11-29): `duckdb_history_update` with constant SET
+      values stored exactly as a load stores them (MTR
+      `history_request_update`).
+- [ ] Phases 3-4: undo, replicated mode.
 - [ ] `duckdb_history_delete` / `duckdb_history_update` (DWL#8): loadable
       functions, WHERE required, MySQL semantics through the offload
       translator, `force`, local by default or replicated through

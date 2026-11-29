@@ -46,10 +46,11 @@ flowchart LR
   `duckdb_avoid_purge`) become archive marks instead of deletes.
   `duckdb_history_scope = LIVE | FULL` (session variable or `SET_VAR` hint)
   chooses between live rows only and the full history. FULL scope requires
-  the `DUCKDB_HISTORY_READER` privilege. Obsolete history is removed with
-  `SELECT duckdb_history_delete('DELETE FROM t WHERE ...', FALSE)`, a
-  function of the plugin that evaluates the WHERE exactly as MySQL would
-  (`DUCKDB_HISTORY_ADMIN`; local to each server for now).
+  the `DUCKDB_HISTORY_READER` privilege. Obsolete history is removed or corrected with
+  `SELECT duckdb_history_delete('DELETE FROM t WHERE ...', FALSE)` and
+  `duckdb_history_update('UPDATE t SET flag = 1 WHERE ...', FALSE)`,
+  functions of the plugin that evaluate the statement exactly as MySQL
+  would (`DUCKDB_HISTORY_ADMIN`; local to each server for now).
 - **Consistent with InnoDB.** A transaction becomes visible in DuckDB only
   after its InnoDB commit. The applied position is committed in the same
   DuckDB transaction as the data. `duckdb_offload_wait_applied` gives
@@ -108,7 +109,7 @@ The function-by-function version of both paths is in the
 | `SECONDARY_LOAD` / `UNLOAD`, detach and reattach, history copies (DWL-03) | done |
 | Binlog applier: DML, large transactions, DDL follow-up, compressed payloads (DWL-04) | done |
 | History retention, tagged purges, LIVE/FULL scope (DWL-05) | done |
-| History maintenance: `duckdb_history_delete` / `duckdb_history_update` on archived rows, local or replicated, with undo (DWL-08) | in progress: phase 1 done (`duckdb_history_delete`, `duckdb_history_count`, local mode, 2026-11-28); update, undo and replicated mode next |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update` on archived rows, local or replicated, with undo (DWL-08) | in progress: phases 1-2 done (`duckdb_history_delete`, `duckdb_history_update`, `duckdb_history_count`, local mode, 2026-11-28/29); undo and replicated mode next |
 | From POC to beta and GA: SQL coverage, crash safety and consistency check, apply throughput, resource governance, storage space, backup, CI, target release; then history completion, types, security, observability, packaging, upgrades, operations guide (DWL-09 … DWL-23) | planned — [worklog index](/project_duckdb/worklog-index.md) |
 | Query offload: expressions, joins, subqueries, derived tables, views, CTEs, UNION / INTERSECT / EXCEPT, LIKE, collations, prepared statement parameters and variables, CAST / CONVERT, DATE_FORMAT, NOW() and the other clock functions (DWL-06) | done for the POC; the remaining SQL (window functions, ROLLUP, `_ci` LIKE, GROUP_CONCAT, ...) is [DWL-09](/project_duckdb/DWL-09-sql-coverage-extension.md) |
 | JSON and spatial columns (loaded; the column itself, IS NULL and COUNT offloaded) | done |

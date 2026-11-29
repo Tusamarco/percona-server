@@ -54,7 +54,7 @@ SET SESSION use_secondary_engine = ON;
 SELECT duckdb_history_delete('DELETE FROM h', FALSE);
 ERROR HY000: duckdb_history_delete UDF failed; the statement has no WHERE clause: a statement without WHERE is never executed
 SELECT duckdb_history_delete('DELETE FROM h WHERE 1 = 1', FALSE);
-ERROR HY000: duckdb_history_delete UDF failed; the WHERE clause cannot be translated exactly (constant_where)
+ERROR HY000: duckdb_history_delete UDF failed; the WHERE clause is constant: a statement without a real WHERE condition is never executed
 SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0 ORDER BY id', FALSE);
 ERROR HY000: duckdb_history_delete UDF failed; ORDER BY and LIMIT are not accepted
 SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0 LIMIT 1', FALSE);
@@ -66,7 +66,7 @@ ERROR HY000: duckdb_history_delete UDF failed; subqueries are not accepted in th
 SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0; DROP TABLE h', FALSE);
 ERROR HY000: duckdb_history_delete UDF failed; only one statement is accepted
 SELECT duckdb_history_delete('UPDATE h SET c = 1 WHERE id > 0', FALSE);
-ERROR HY000: duckdb_history_delete UDF failed; the statement must be a DELETE
+ERROR HY000: duckdb_history_delete UDF failed; the statement must be a DELETE (duckdb_history_update takes an UPDATE)
 SELECT duckdb_history_delete('DELETE FROM h WHERE nosuch > 0', FALSE);
 ERROR HY000: duckdb_history_delete UDF failed; Unknown column 'nosuch' in 'where clause' (error 1054)
 SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0');

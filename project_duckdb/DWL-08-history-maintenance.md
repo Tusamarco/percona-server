@@ -2,7 +2,7 @@
 
 Affects: Percona Server 9.7 — Status: design agreed (2026-11-28; replaces
 the stored-procedure design of 2026-11-27), implementation in progress
-(phase 1 done 2026-11-28), part of the POC
+(phases 1-2 done 2026-11-28/29), part of the POC
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -297,7 +297,7 @@ next:
 | Phase | Content | State |
 |---|---|---|
 | 1 | `duckdb_history_delete`, local mode, `force` FALSE and TRUE (`DIVERGED` state, no offload until a reload), every refusal, `DUCKDB_HISTORY_ADMIN`, the request log, `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`, status counters; `duckdb_history_count` (dry run, same translation) | done 2026-11-28, MTR `history_request_local` |
-| 2 | `duckdb_history_update` with constant SET values (weights, ENUM / SET indexes) | |
+| 2 | `duckdb_history_update` with constant SET values (weights, ENUM / SET indexes) | done 2026-11-29, MTR `history_request_update` |
 | 3 | Undo: `duckdb_history_undo`, `duckdb_history_undo_purge`, `duckdb_history_undo_retention_days` (global and session), expiry by the applier | |
 | 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | |
 
@@ -331,6 +331,31 @@ next:
 - `DIVERGED`: a registry state (`lake.__mysql.tables.state = 'diverged'`)
   set when force deleted live rows; the applier keeps applying, the offload
   refuses `diverged:db.t`, a load (resync) clears it.
+
+## Phase 2 as implemented (2026-11-29)
+
+- The lexer also accepts `UPDATE [db.]t SET col = <value> [, ...] WHERE
+  ...` (unqualified columns, each once, no subquery);
+  `duckdb_history_count` takes a DELETE or an UPDATE.
+- The SET values are the select list of the translation query (`SELECT
+  (<v1>), (<v2>) FROM db.t WHERE <cond>`), so MySQL resolves them as it
+  would in the UPDATE. The capture refuses a value that is not a constant,
+  the primary key, a generated column or an unknown column, stores each
+  value in the table's own field (`Item::save_in_field`; anything but
+  `TYPE_OK` is refused: out of range, truncated, NULL in NOT NULL), and
+  writes a one-row DuckDB chunk with the load's own functions
+  (`store_field()`, `collation_weight()`, the ENUM / SET index): the value
+  is encoded exactly as a load encodes it.
+- The change: in one DuckDB transaction under `apply_mutex`, the chunk is
+  appended to a temporary table and `UPDATE lake.db.t AS tgt SET c = v.c,
+  "__w_c" = v."__w_c", ... FROM v WHERE tgt.rowid IN (<rows>)` (plus
+  `__archived_at IS NOT NULL` with force FALSE); the request is recorded
+  with kind `UPDATE`.
+- MTR `history_request_update` compares the updated archived rows with an
+  InnoDB table storing the same values (accented `_ci` text and its weight,
+  ENUM and its index, CHAR with trailing spaces, DECIMAL, a leap-day DATE,
+  a negative TIME, TIMESTAMP under `+02:00` read again under `+00:00`,
+  NULLs, a generated column): identical.
 
 ## Test Plan
 

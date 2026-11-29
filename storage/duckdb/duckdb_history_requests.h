@@ -19,11 +19,13 @@
   tables), with MySQL's semantics.
 
     SELECT duckdb_history_delete('DELETE FROM db.t WHERE ...', force);
-    SELECT duckdb_history_count('DELETE FROM db.t WHERE ...', force);
+    SELECT duckdb_history_update('UPDATE db.t SET c = 1 WHERE ...', force);
+    SELECT duckdb_history_count('DELETE ... | UPDATE ...', force);
 
   Phase 1: local mode (this server's copy only, not in the binary log),
   force FALSE (archived rows only) or TRUE (live rows too: the copy becomes
   DIVERGED), the dry run, the request log and its INFORMATION_SCHEMA table.
+  Phase 2: duckdb_history_update (constant SET values).
 */
 
 #ifndef STORAGE_DUCKDB_DUCKDB_HISTORY_REQUESTS_H_

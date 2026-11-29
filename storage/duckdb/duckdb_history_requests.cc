@@ -46,6 +46,7 @@
 #include "sql/sql_show.h"    // schema_table_store_record
 #include "sql/table.h"
 #include "sql/tztime.h"  // Time_zone
+#include "storage/duckdb/duckdb_collation.h"  // needs_weight, kWeightPrefix
 #include "storage/duckdb/duckdb_lake.h"
 #include "storage/duckdb/duckdb_log.h"
 #include "storage/duckdb/duckdb_progress.h"  // wait_for_applier
@@ -188,58 +189,120 @@ bool word_is(const Token &t, const char *w) {
 }
 
 struct Parsed {
-  std::string db;     // as written (empty: the session's database)
-  std::string table;  // as written
+  bool update{false};  // UPDATE (else DELETE)
+  std::string db;      // as written (empty: the session's database)
+  std::string table;   // as written
+  // UPDATE: (column, value expression text), in order.
+  std::vector<std::pair<std::string, std::string>> sets;
   std::string where;  // the condition text after WHERE
 };
 
-// DELETE FROM [db.]table WHERE <condition>, nothing else.
-bool parse_delete(const std::string &stmt, Parsed *p, std::string *err) {
+//   DELETE FROM [db.]table WHERE <condition>
+//   UPDATE [db.]table SET col = <value> [, col = <value>]... WHERE <condition>
+// and nothing else.
+bool parse_statement(const std::string &stmt, Parsed *p, std::string *err) {
   Lexer lex(stmt);
   Token t;
   auto next = [&]() { return lex.next(&t, err); };
   if (!next()) return true;
-  if (!word_is(t, "DELETE")) {
-    *err = "the statement must be a DELETE";
+  if (word_is(t, "UPDATE")) {
+    p->update = true;
+  } else if (!word_is(t, "DELETE")) {
+    *err = "the statement must be a DELETE or an UPDATE";
     return true;
   }
   if (!next()) return true;
   if (word_is(t, "LOW_PRIORITY") || word_is(t, "QUICK") ||
       word_is(t, "IGNORE")) {
-    *err = "DELETE modifiers (LOW_PRIORITY, QUICK, IGNORE) are not accepted";
+    *err = "modifiers (LOW_PRIORITY, QUICK, IGNORE) are not accepted";
     return true;
   }
-  if (!word_is(t, "FROM")) {
-    *err = "only DELETE FROM [db.]table WHERE ... is accepted";
-    return true;
+  if (!p->update) {
+    if (!word_is(t, "FROM")) {
+      *err = "only DELETE FROM [db.]table WHERE ... is accepted";
+      return true;
+    }
+    if (!next()) return true;
   }
-  if (!next()) return true;
-  auto ident = [&](std::string *out) {
+  auto ident = [&](std::string *out, const char *what) {
     if (t.kind != Token::WORD && t.kind != Token::QUOTED_IDENT) {
-      *err = "a table name is expected after FROM";
+      *err = std::string(what) + " is expected";
       return true;
     }
     *out = t.text;
     return false;
   };
   std::string first;
-  if (ident(&first) || !next()) return true;
+  if (ident(&first, "a table name") || !next()) return true;
   if (t.kind == Token::PUNCT && t.text == ".") {
-    if (!next() || ident(&p->table) || !next()) return true;
+    if (!next() || ident(&p->table, "a table name") || !next()) return true;
     p->db = first;
   } else {
     p->table = first;
   }
-  if (t.kind == Token::END ||
-      (t.kind == Token::PUNCT && t.text == ";")) {
+  auto no_where = [&]() {
     *err = "the statement has no WHERE clause: a statement without WHERE is "
            "never executed";
     return true;
-  }
-  if (!word_is(t, "WHERE")) {
+  };
+  auto one_table = [&]() {
     *err = "only one table, without alias, USING, JOIN or PARTITION, is "
            "accepted";
     return true;
+  };
+  if (p->update) {
+    if (!word_is(t, "SET")) return one_table();
+    // col = <value>, ... up to WHERE at depth 0.
+    for (;;) {
+      if (!next()) return true;
+      std::string col;
+      if (ident(&col, "a column name") || !next()) return true;
+      if (t.kind == Token::PUNCT && t.text == ".") {
+        *err = "SET columns are named without table or database";
+        return true;
+      }
+      if (!(t.kind == Token::PUNCT && t.text == "=")) {
+        *err = "SET col = value is expected";
+        return true;
+      }
+      size_t begin = t.end, end = t.end;
+      int depth = 0;
+      bool more = false;
+      for (;;) {
+        if (!next()) return true;
+        if (t.kind == Token::END ||
+            (t.kind == Token::PUNCT && t.text == ";"))
+          return no_where();
+        if (t.kind == Token::PUNCT && t.text == "(") depth++;
+        if (t.kind == Token::PUNCT && t.text == ")") depth--;
+        if (depth == 0 && t.kind == Token::PUNCT && t.text == ",") {
+          more = true;
+          break;
+        }
+        if (depth == 0 && word_is(t, "WHERE")) break;
+        if (word_is(t, "SELECT")) {
+          *err = "subqueries are not accepted";
+          return true;
+        }
+        end = t.end;
+      }
+      const std::string value = stmt.substr(begin, end - begin);
+      if (value.find_first_not_of(" \t\r\n") == std::string::npos) {
+        *err = "SET " + col + " has no value";
+        return true;
+      }
+      for (const auto &s : p->sets)
+        if (native_strcasecmp(s.first.c_str(), col.c_str()) == 0) {
+          *err = "column " + col + " is set twice";
+          return true;
+        }
+      p->sets.emplace_back(col, value);
+      if (!more) break;
+    }
+  } else {
+    if (t.kind == Token::END || (t.kind == Token::PUNCT && t.text == ";"))
+      return no_where();
+    if (!word_is(t, "WHERE")) return one_table();
   }
   const size_t where_begin = t.end;
   size_t where_end = where_begin;
@@ -274,11 +337,8 @@ bool parse_delete(const std::string &stmt, Parsed *p, std::string *err) {
     where_end = t.end;
   }
   p->where = stmt.substr(where_begin, where_end - where_begin);
-  if (p->where.find_first_not_of(" \t\r\n") == std::string::npos) {
-    *err = "the statement has no WHERE condition: a statement without WHERE "
-           "is never executed";
-    return true;
-  }
+  if (p->where.find_first_not_of(" \t\r\n") == std::string::npos)
+    return no_where();
   return false;
 }
 
@@ -303,10 +363,20 @@ std::string sql_text(const std::string &value) {
 // ----------------------------------------------------------- translation
 
 struct Translation {
+  // In: the SET columns of an UPDATE, in the order of the select list.
+  std::vector<std::string> set_columns;
+  // Out:
   bool done{false};
-  std::string reason;  // refused by the translator
+  std::string reason;  // refused by the translator, or by the capture
   std::string db, table;
   std::string rowid_sql;  // SELECT t0.rowid FROM lake.db.t AS t0 WHERE ...
+  // UPDATE: the copy's columns to set (values, weights, ENUM / SET indexes)
+  // and one row with their values, stored as a load stores them.
+  std::vector<std::string> copy_columns;
+  duckdb_data_chunk values{nullptr};
+  ~Translation() {
+    if (values != nullptr) duckdb_destroy_data_chunk(&values);
+  }
 };
 
 std::mutex g_tr_mutex;
@@ -361,8 +431,19 @@ bool translate(THD *thd, const Parsed &p, Translation *out, std::string *err) {
   setup.push_back("SET SESSION use_secondary_engine = FORCED");
   setup.push_back("SET SESSION duckdb_history_scope = 'FULL'");
   setup.push_back("SET SESSION duckdb_offload_wait_applied = OFF");
-  const std::string query = "SELECT 1 FROM " + mysql_ident(db) + "." +
-                            mysql_ident(p.table) + " WHERE " + p.where;
+  // UPDATE: the SET values are the select list, so MySQL resolves them and
+  // the capture stores them in the table's own fields.
+  std::string list = "1";
+  if (p.update) {
+    list.clear();
+    for (const auto &s : p.sets) {
+      if (!list.empty()) list += ", ";
+      list += "(" + s.second + ")";
+      out->set_columns.push_back(s.first);
+    }
+  }
+  const std::string query = "SELECT " + list + " FROM " + mysql_ident(db) +
+                            "." + mysql_ident(p.table) + " WHERE " + p.where;
 
   std::string session_err;
   bool attach_failed = false;
@@ -389,8 +470,10 @@ bool translate(THD *thd, const Parsed &p, Translation *out, std::string *err) {
     return true;
   }
   if (!out->reason.empty()) {
-    *err = "the WHERE clause cannot be translated exactly (" + out->reason +
-           ")";
+    *err = out->reason.find(' ') != std::string::npos
+               ? out->reason
+               : "the statement cannot be translated exactly (" +
+                     out->reason + ")";
     return true;
   }
   return false;
@@ -426,16 +509,21 @@ bool query_count(duckdb_connection c, const std::string &sql,
   return false;
 }
 
+// Which statement a function takes.
+enum class Takes { DELETE_ONLY, UPDATE_ONLY, EITHER };
+
 struct Request {
   std::string stmt;
   bool force{false};
   bool count_only{false};
+  Takes takes{Takes::DELETE_ONLY};
 };
 
 struct Outcome {
   unsigned long long id{0};
   unsigned long long rows{0};
   unsigned long long live_rows{0};
+  bool update{false};
 };
 
 // The common part of the functions: checks, translation, the change (or the
@@ -459,7 +547,18 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
     return true;
   }
   Parsed p;
-  if (parse_delete(rq.stmt, &p, err)) return true;
+  if (parse_statement(rq.stmt, &p, err)) return true;
+  if (rq.takes == Takes::DELETE_ONLY && p.update) {
+    *err = "the statement must be a DELETE (duckdb_history_update takes an "
+           "UPDATE)";
+    return true;
+  }
+  if (rq.takes == Takes::UPDATE_ONLY && !p.update) {
+    *err = "the statement must be an UPDATE (duckdb_history_delete takes a "
+           "DELETE)";
+    return true;
+  }
+  out->update = p.update;
   Translation tr;
   if (translate(thd, p, &tr, err)) return true;
 
@@ -467,9 +566,13 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
   // server resolved.
   Table_ref tl(tr.db.c_str(), tr.db.size(), tr.table.c_str(), tr.table.size(),
                tr.table.c_str(), TL_READ);
-  if (check_table_access(thd, rq.count_only ? SELECT_ACL : DELETE_ACL, &tl,
-                         false, 1, true)) {
-    *err = std::string(rq.count_only ? "SELECT" : "DELETE") +
+  const Access_bitmask need = rq.count_only ? SELECT_ACL
+                              : p.update    ? UPDATE_ACL
+                                            : DELETE_ACL;
+  if (check_table_access(thd, need, &tl, false, 1, true)) {
+    *err = std::string(rq.count_only ? "SELECT"
+                       : p.update    ? "UPDATE"
+                                     : "DELETE") +
            " privilege on " + tr.db + "." + tr.table + " is required";
     return true;
   }
@@ -533,7 +636,24 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
     return false;
   }
 
-  const std::string delete_sql = "DELETE FROM " + lake + target;
+  // DELETE by rowid; UPDATE from a one-row temporary table holding the new
+  // values as a load would store them (value, weight, ENUM / SET index).
+  std::string change_sql;
+  if (p.update) {
+    std::string sets;
+    for (const std::string &c : tr.copy_columns)
+      sets += (sets.empty() ? "" : ", ") + c + " = v." + c;
+    const std::string archived_only_tgt =
+        state.retain_history ? " AND tgt.\"__archived_at\" IS NOT NULL" : "";
+    change_sql = "UPDATE " + lake + " AS tgt SET " + sets +
+                 " FROM __duckdb_history_values AS v WHERE tgt.rowid IN (" +
+                 tr.rowid_sql + ")" + (rq.force ? "" : archived_only_tgt);
+  } else {
+    change_sql = "DELETE FROM " + lake + target;
+  }
+  std::string columns;
+  for (const std::string &c : tr.copy_columns)
+    columns += (columns.empty() ? "" : ", ") + c;
   std::lock_guard<std::mutex> apply_guard(Lake::instance().apply_mutex());
   bool began = false;
   const bool failed = con->execute(
@@ -544,10 +664,35 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
             query_count(c, "SELECT count(*) FROM " + lake + rows_of + live_only,
                         &out->live_rows, e))
           return true;
+        if (p.update) {
+          if (run_sql(c,
+                      "CREATE TEMP TABLE __duckdb_history_values AS SELECT " +
+                          columns + " FROM " + lake + " LIMIT 0",
+                      e))
+            return true;
+          duckdb_appender app = nullptr;
+          if (duckdb_appender_create_ext(c, "temp", "main",
+                                         "__duckdb_history_values",
+                                         &app) == DuckDBError) {
+            const char *m = duckdb_appender_error(app);
+            *e = m != nullptr ? m : "cannot append the new values";
+            duckdb_appender_destroy(&app);
+            return true;
+          }
+          const bool append_failed =
+              duckdb_append_data_chunk(app, tr.values) == DuckDBError ||
+              duckdb_appender_close(app) == DuckDBError;
+          if (append_failed) {
+            const char *m = duckdb_appender_error(app);
+            *e = m != nullptr ? m : "cannot append the new values";
+          }
+          duckdb_appender_destroy(&app);
+          if (append_failed) return true;
+        }
         duckdb_result res;
-        if (duckdb_query(c, delete_sql.c_str(), &res) == DuckDBError) {
+        if (duckdb_query(c, change_sql.c_str(), &res) == DuckDBError) {
           const char *m = duckdb_result_error(&res);
-          *e = m != nullptr ? m : "DELETE failed";
+          *e = m != nullptr ? m : "the change failed";
           duckdb_destroy_result(&res);
           return true;
         }
@@ -560,11 +705,12 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
           return true;
         if (run_sql(c,
                     "INSERT INTO lake.__mysql.history_requests VALUES (" +
-                        std::to_string(out->id) + ", 'local', 'DELETE', " +
+                        std::to_string(out->id) + ", 'local', " +
+                        (p.update ? "'UPDATE', " : "'DELETE', ") +
                         quote_literal(tr.db) + ", " + quote_literal(tr.table) +
                         ", " + (rq.force ? "true" : "false") + ", " +
                         quote_literal(rq.stmt) + ", " +
-                        quote_literal(delete_sql) + ", " +
+                        quote_literal(change_sql) + ", " +
                         std::to_string(out->rows) + ", " +
                         std::to_string(out->live_rows) + ", 'done', " +
                         quote_literal(requester(thd)) +
@@ -579,7 +725,13 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
                         " AND tbl = " + quote_literal(tr.table),
                     e))
           return true;
-        return run_sql(c, "COMMIT", e);
+        if (run_sql(c, "COMMIT", e)) return true;
+        if (p.update) {
+          std::string ignored;
+          run_sql(c, "DROP TABLE IF EXISTS temp.main.__duckdb_history_values",
+                  &ignored);
+        }
+        return false;
       },
       &lake_err);
   if (failed) {
@@ -597,13 +749,15 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
   if (out->live_rows > 0) {
     Registry::instance().mark_diverged(tr.db, tr.table);
     DUCKDB_LOG_WARNING(
-        "history request %llu deleted %llu live rows of %s.%s "
+        "history request %llu %s %llu live rows of %s.%s "
         "(force): the copy differs from InnoDB and is not offloaded until "
         "it is loaded again",
-        out->id, out->live_rows, tr.db.c_str(), tr.table.c_str());
+        out->id, p.update ? "updated" : "deleted", out->live_rows,
+        tr.db.c_str(), tr.table.c_str());
   }
-  DUCKDB_LOG_INFO("history request %llu by %s: %llu rows deleted from %s.%s",
-                  out->id, requester(thd).c_str(), out->rows, tr.db.c_str(),
+  DUCKDB_LOG_INFO("history request %llu by %s: %llu rows %s in %s.%s",
+                  out->id, requester(thd).c_str(), out->rows,
+                  p.update ? "updated" : "deleted", tr.db.c_str(),
                   tr.table.c_str());
   return false;
 }
@@ -651,7 +805,7 @@ void free_state(UDF_INIT *initid) {
 
 // Runs the request once; errors go to the client as ER_UDF_ERROR.
 UdfState *run_once(const char *name, UDF_INIT *initid, UDF_ARGS *args,
-                   bool count_only) {
+                   bool count_only, Takes takes) {
   auto *st = reinterpret_cast<UdfState *>(initid->ptr);
   if (st->done) return st;
   st->done = true;
@@ -660,6 +814,7 @@ UdfState *run_once(const char *name, UDF_INIT *initid, UDF_ARGS *args,
   rq.stmt.assign(args->args[0], args->lengths[0]);
   rq.force = *reinterpret_cast<long long *>(args->args[1]) != 0;
   rq.count_only = count_only;
+  rq.takes = takes;
   Outcome out;
   std::string err;
   bool failed = true;
@@ -682,7 +837,8 @@ UdfState *run_once(const char *name, UDF_INIT *initid, UDF_ARGS *args,
     g_requests++;
     g_rows += out.rows;
     st->text = "request " + std::to_string(out.id) + ": " +
-               std::to_string(out.rows) + " rows deleted";
+               std::to_string(out.rows) +
+               (out.update ? " rows updated" : " rows deleted");
     if (out.live_rows > 0)
       st->text += " (" + std::to_string(out.live_rows) +
                   " live rows: the copy is DIVERGED until it is loaded again)";
@@ -696,10 +852,9 @@ bool delete_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
   return false;
 }
 
-char *delete_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
-                  unsigned long *length, unsigned char *is_null,
-                  unsigned char *error) {
-  UdfState *st = run_once("duckdb_history_delete", initid, args, false);
+// The text result of delete / update.
+char *text_result(UdfState *st, char *result, unsigned long *length,
+                  unsigned char *is_null, unsigned char *error) {
   if (st->failed) {
     *error = 1;
     *is_null = 1;
@@ -715,13 +870,36 @@ char *delete_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
   return result;
 }
 
+char *delete_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
+                  unsigned long *length, unsigned char *is_null,
+                  unsigned char *error) {
+  return text_result(run_once("duckdb_history_delete", initid, args, false,
+                              Takes::DELETE_ONLY),
+                     result, length, is_null, error);
+}
+
+bool update_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
+  if (check_args("duckdb_history_update", initid, args, message)) return true;
+  initid->max_length = 512;
+  return false;
+}
+
+char *update_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
+                  unsigned long *length, unsigned char *is_null,
+                  unsigned char *error) {
+  return text_result(run_once("duckdb_history_update", initid, args, false,
+                              Takes::UPDATE_ONLY),
+                     result, length, is_null, error);
+}
+
 bool count_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
   return check_args("duckdb_history_count", initid, args, message);
 }
 
 long long count_main(UDF_INIT *initid, UDF_ARGS *args, unsigned char *is_null,
                      unsigned char *error) {
-  UdfState *st = run_once("duckdb_history_count", initid, args, true);
+  UdfState *st = run_once("duckdb_history_count", initid, args, true,
+                          Takes::EITHER);
   if (st->failed) {
     *error = 1;
     *is_null = 1;
@@ -742,6 +920,8 @@ struct FunctionDef {
 const FunctionDef kFunctions[] = {
     {"duckdb_history_delete", STRING_RESULT,
      reinterpret_cast<Udf_func_any>(delete_main), delete_init},
+    {"duckdb_history_update", STRING_RESULT,
+     reinterpret_cast<Udf_func_any>(update_main), update_init},
     {"duckdb_history_count", INT_RESULT,
      reinterpret_cast<Udf_func_any>(count_main), count_init},
 };
@@ -867,6 +1047,130 @@ int fill(THD *thd, Table_ref *tables, Item *) {
   }
 }
 
+// UPDATE: each SET value (a constant of the select list) is stored in the
+// table's own field with MySQL's conversion rules, then written to a
+// one-row chunk exactly as a load writes a row: the value, its collation
+// weight, its ENUM / SET index. Anything MySQL would only accept with a
+// warning (truncation, a NULL in a NOT NULL column) is refused.
+bool capture_update(Translation *tr, Query_block *qb, TABLE *table) {
+  const size_t n = tr->set_columns.size();
+  if (qb->num_visible_fields() != n) {
+    tr->reason = "unexpected_select_list";
+    return true;
+  }
+  std::vector<Field *> fields;
+  for (const std::string &name : tr->set_columns) {
+    Field *found = nullptr;
+    for (Field **f = table->field; *f != nullptr; ++f)
+      if (my_strcasecmp(system_charset_info, (*f)->field_name, name.c_str()) ==
+          0)
+        found = *f;
+    if (found == nullptr) {
+      tr->reason = "unknown column " + name + " in SET";
+      return true;
+    }
+    if (found->is_flag_set(PRI_KEY_FLAG)) {
+      tr->reason = "the primary key column " + name +
+                   " cannot be changed (the key identifies the archived rows)";
+      return true;
+    }
+    if (found->is_gcol()) {
+      tr->reason = "the generated column " + name + " cannot be set";
+      return true;
+    }
+    fields.push_back(found);
+  }
+  std::vector<duckdb_logical_type> types;
+  auto free_types = [&types] {
+    for (auto &type : types) duckdb_destroy_logical_type(&type);
+  };
+  std::vector<Field *> weighted, indexed;
+  size_t k = 0;
+  for (Item *item : qb->visible_fields()) {
+    Field *f = fields[k++];
+    if (!item->const_item()) {
+      tr->reason = std::string("the value of ") + f->field_name +
+                   " must be a constant";
+      free_types();
+      return true;
+    }
+    bitmap_set_bit(table->write_set, f->field_index());
+    bitmap_set_bit(table->read_set, f->field_index());
+    const type_conversion_status st = item->save_in_field(f, true);
+    if (st != TYPE_OK) {
+      tr->reason = std::string("the value of ") + f->field_name +
+                   " does not fit the column exactly (MySQL would " +
+                   (st == TYPE_ERR_NULL_CONSTRAINT_VIOLATION
+                        ? "refuse NULL"
+                        : "refuse it, or store another value with a "
+                          "warning") +
+                   ")";
+      free_types();
+      return true;
+    }
+    std::string type_err;
+    const std::string column_type = duckdb_column_type(*f, &type_err);
+    if (column_type.empty()) {
+      tr->reason = type_err;
+      free_types();
+      return true;
+    }
+    tr->copy_columns.push_back(quote_ident(f->field_name));
+    types.push_back(duckdb_create_logical_type(chunk_type(*f)));
+    if (column_type == "VARCHAR" && needs_weight(f->charset())) weighted.push_back(f);
+    if (!index_column_type(*f).empty()) indexed.push_back(f);
+  }
+  for (Field *f : weighted) {
+    tr->copy_columns.push_back(
+        quote_ident(std::string(kWeightPrefix) + f->field_name));
+    types.push_back(duckdb_create_logical_type(DUCKDB_TYPE_BLOB));
+  }
+  for (Field *f : indexed) {
+    tr->copy_columns.push_back(
+        quote_ident(std::string(kIndexPrefix) + f->field_name));
+    types.push_back(duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT));
+  }
+  tr->values = duckdb_create_data_chunk(types.data(), types.size());
+  free_types();
+  if (tr->values == nullptr) {
+    tr->reason = "cannot_allocate_values";
+    return true;
+  }
+  duckdb_data_chunk_set_size(tr->values, 1);
+  size_t col = 0;
+  std::string store_err;
+  for (Field *f : fields) {
+    duckdb_vector vec = duckdb_data_chunk_get_vector(tr->values, col++);
+    if (f->is_null())
+      store_null(vec, 0);
+    else if (store_field(vec, 0, *f, &store_err)) {
+      tr->reason = store_err;
+      return true;
+    }
+  }
+  for (Field *f : weighted) {
+    duckdb_vector vec = duckdb_data_chunk_get_vector(tr->values, col++);
+    if (f->is_null()) {
+      store_null(vec, 0);
+      continue;
+    }
+    String buf;
+    const String *v = f->val_str(&buf);
+    const std::string w = collation_weight(f->charset(), v->ptr(), v->length());
+    duckdb_vector_assign_string_element_len(vec, 0, w.data(), w.size());
+  }
+  for (Field *f : indexed) {
+    duckdb_vector vec = duckdb_data_chunk_get_vector(tr->values, col++);
+    if (f->is_null()) {
+      store_null(vec, 0);
+      continue;
+    }
+    static_cast<uint64_t *>(duckdb_vector_get_data(vec))[0] =
+        static_cast<uint64_t>(f->val_int());
+  }
+  return false;
+}
+
 }  // namespace
 
 bool history_translating() { return translation_here() != nullptr; }
@@ -894,7 +1198,8 @@ bool history_translate_capture(THD *, LEX *lex, const std::string &sql,
   }
   Item *where = qb->where_cond();
   if (where == nullptr || where->const_item()) {
-    tr->reason = "constant_where";
+    tr->reason = "the WHERE clause is constant: a statement without a real "
+                 "WHERE condition is never executed";
     return true;
   }
   const TABLE *t = qb->leaf_tables->table;
@@ -910,6 +1215,8 @@ bool history_translate_capture(THD *, LEX *lex, const std::string &sql,
     return true;
   }
   tr->rowid_sql = "SELECT t0.rowid" + sql.substr(at);
+  if (!tr->set_columns.empty())
+    capture_update(tr, qb, qb->leaf_tables->table);
   return true;
 }
 
