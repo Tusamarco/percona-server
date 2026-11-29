@@ -36,6 +36,7 @@
 #include "storage/duckdb/duckdb_offload.h"   // ddl_wait_refresh
 #include "storage/duckdb/duckdb_progress.h"  // wait_for_applier
 #include "storage/duckdb/duckdb_registry.h"
+#include "storage/duckdb/duckdb_history_requests.h"  // kRequestsDb
 #include "storage/duckdb/duckdb_session.h"  // is_internal_session
 
 namespace duckdb_se {
@@ -227,9 +228,19 @@ void wait_for_ddl_refresh(THD *thd) {
 // matters. The replication applier, other system threads and the plugin's
 // own sessions are not checked.
 int check_logged_write(THD *thd, const mysql_event_table_access *ev) {
-  if (thd->system_thread != NON_SYSTEM_THREAD || is_internal_session(thd) ||
-      !opt_bin_log)
+  if (thd->system_thread != NON_SYSTEM_THREAD || is_internal_session(thd))
     return 0;
+  // The replicated history requests (DWL#8 phase 4) are written by the
+  // plugin only: a row added by hand would be applied by every server.
+  // Deleting old rows is housekeeping, and allowed.
+  if (ev->event_subclass != MYSQL_AUDIT_TABLE_ACCESS_DELETE &&
+      std::string(ev->table_database.str, ev->table_database.length) ==
+          kRequestsDb)
+    return stop(thd, std::string("the tables of ") + kRequestsDb +
+                         " are written by the DuckDB plugin only (use "
+                         "duckdb_history_delete / duckdb_history_update with "
+                         "replicate TRUE)");
+  if (!opt_bin_log) return 0;
   // MTR: lets a write through so the applier's own checks are tested.
   DBUG_EXECUTE_IF("duckdb_guard_skip_write_check", return 0;);
   const std::string db(ev->table_database.str, ev->table_database.length);

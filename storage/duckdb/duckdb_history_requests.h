@@ -26,6 +26,10 @@
   force FALSE (archived rows only) or TRUE (live rows too: the copy becomes
   DIVERGED), the dry run, the request log and its INFORMATION_SCHEMA table.
   Phase 2: duckdb_history_update (constant SET values).
+  Phase 3: undo, per table ("history_undo_days").
+  Phase 4: replicated mode (third argument TRUE): the request is a row of
+  __duckdb.history_requests written to the binary log; every server's
+  binlog applier, the source's included, applies it to its own copy.
 */
 
 #ifndef STORAGE_DUCKDB_DUCKDB_HISTORY_REQUESTS_H_
@@ -44,6 +48,33 @@ namespace duckdb_se {
 
 /** The dynamic privilege the functions require (with DELETE on the table). */
 extern const char kHistoryAdminPrivilege[];
+
+/** Replicated requests (DWL#8 phase 4): the InnoDB table whose rows carry
+    them through the binary log. */
+extern const char kRequestsDb[];
+extern const char kRequestsTable[];
+
+/** A replicated request, as the binlog applier decodes it. */
+struct ReplicatedRequest {
+  std::string key;  // the source's request key
+  bool update{false};
+  std::string db, tbl;
+  bool force{false};
+  bool undo_wanted{true};
+  std::string rowid_sql, sets, columns, stmt, requested_by;
+};
+
+/**
+  Applies a replicated request to this server's copy, in one DuckDB
+  transaction with the applier's position (pos, gtid). A request this copy
+  cannot take (not loaded, ...) is recorded as failed, not an error. The
+  caller (the applier) holds apply_mutex. true on a DuckDB error.
+*/
+struct BinlogPos;
+bool history_apply_replicated(duckdb_connection con,
+                              const ReplicatedRequest &rq,
+                              const BinlogPos &pos, const std::string &gtid,
+                              std::string *err);
 
 /** The request log, created when the lake opens. */
 const char *history_requests_create_sql();
@@ -71,6 +102,8 @@ bool history_translate_capture(THD *thd, LEX *lex, const std::string &sql,
     "history_undo_days", and the session switch duckdb_history_undo. */
 unsigned history_undo_max_days();
 bool history_undo_enabled(THD *thd);
+/** duckdb_history_request_wait_timeout (seconds, 0: no limit). */
+unsigned long history_request_wait_seconds(THD *thd);
 
 /**
   Makes the pending requests on a table final (marked rows deleted,

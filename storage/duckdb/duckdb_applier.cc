@@ -503,6 +503,11 @@ void OpenTransaction::rollback(Lake::Connection &con) {
   m_lock.unlock();
 }
 
+bool write_applied_position(duckdb_connection c, const BinlogPos &pos,
+                            const std::string &gtid, std::string *err) {
+  return write_position(c, pos, gtid, err);
+}
+
 bool commit_batch(Lake::Connection &con, const Batch &batch, bool debug_log,
                   CommitStats *stats, std::string *err) {
   OpenTransaction trx;

@@ -70,7 +70,7 @@ ERROR HY000: duckdb_history_delete UDF failed; the statement must be a DELETE (d
 SELECT duckdb_history_delete('DELETE FROM h WHERE nosuch > 0', FALSE);
 ERROR HY000: duckdb_history_delete UDF failed; Unknown column 'nosuch' in 'where clause' (error 1054)
 SELECT duckdb_history_delete('DELETE FROM h WHERE id > 0');
-ERROR HY000: Can't initialize function 'duckdb_history_delete'; duckdb_history_delete(statement, force): two arguments
+ERROR HY000: Can't initialize function 'duckdb_history_delete'; duckdb_history_delete(statement, force [, replicate]): two or three arguments
 CREATE TABLE plain (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb;
 INSERT INTO plain VALUES (1);
 SELECT duckdb_history_delete('DELETE FROM plain WHERE id > 0', FALSE);

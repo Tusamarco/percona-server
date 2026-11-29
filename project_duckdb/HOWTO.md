@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-48 tests (about 1.5 hours with a debug build); see
+51 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -1014,17 +1014,46 @@ SELECT duckdb_history_update('UPDATE shop.orders_h SET obsolete = 1, note = ''mi
   copy: then the copy is `DIVERGED` (`INFORMATION_SCHEMA.DUCKDB_TABLES`),
   its queries run on InnoDB (`ON`) or fail with `diverged:` (`FORCED`), and
   `ALTER TABLE ... SECONDARY_LOAD` (resync, history kept) brings it back.
-- Local: only this server's copy changes, nothing goes to the binary log.
-  Run it on each server (replicas too, also with `super_read_only`); the
-  replicated mode is phase 4 of DWL-08.
+- Local (default): only this server's copy changes, nothing goes to the
+  binary log. Run it on each server (replicas too, also with
+  `super_read_only`), one at a time: you can stop, or undo, after the
+  first.
+- Replicated (third argument TRUE, since 2026-11-29): every server with
+  the plugin and a copy of the table applies it, in binary log order:
+
+  ```sql
+  SELECT duckdb_history_delete('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE, TRUE);
+  -- -> request 10: 1520 rows deleted (replicated)
+  ```
+
+  The request is written as a row of `__duckdb.history_requests` (InnoDB,
+  created at the first use) by a plugin session, in a transaction of its
+  own with its own GTID; each server's binlog applier, the source's
+  included, applies it with the source's translation (the rows and the
+  new values as DuckDB SQL), in one DuckDB transaction with its applied
+  position. The function waits for this server's applier and returns what
+  it did here; after `duckdb_history_request_wait_timeout` seconds (default
+  300) it returns `request pending (replicated): ... (REQUEST_KEY <key>)`
+  instead: the request is in the binary log and is applied when the
+  applier gets there (KILL QUERY also ends the wait, not the request). Run
+  it on the
+  source: refused with `sql_log_bin = 0`, `read_only` /
+  `super_read_only` or without the binary log. Replicas need
+  `log_replica_updates = ON` (the default), since their applier reads
+  their own binary log. A server whose copy is missing records the request
+  as `failed: ...` and goes on. Each server keeps its own undo and its own
+  request ids (`GTID` in `DUCKDB_HISTORY_REQUESTS` links them).
+  `__duckdb` is written by the plugin only: INSERT and UPDATE by users are
+  refused; deleting old rows is allowed.
 - Privileges: `DUCKDB_HISTORY_ADMIN` plus DELETE (`duckdb_history_delete`)
   or UPDATE (`duckdb_history_update`) on the table (`duckdb_history_count`:
   SELECT); the WHERE and the values need what the same SELECT would need.
 - Refused inside a transaction (`BEGIN`, `autocommit = 0` with an open
   transaction): the change is not part of it and cannot roll back with it.
 - Before it runs it waits until the binlog applier has applied the binary
-  log up to now, then runs under the applier's lock in one DuckDB
-  transaction with its record.
+  log up to now (at most `duckdb_history_request_wait_timeout` seconds,
+  default 300; then an error, nothing changed), then runs under the
+  applier's lock in one DuckDB transaction with its record.
 - Arguments must be constants; in `SELECT ... FROM t` the request runs once.
 - Each request is recorded: `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
   (id, mode, table, force, rows and live rows changed, who, when, the
@@ -1064,7 +1093,6 @@ SELECT duckdb_history_update('UPDATE shop.orders_h SET obsolete = 1, note = ''mi
     date or key range), up to about +30% when they are scattered over the
     whole table; nothing outside the window, nothing on LIVE queries,
     nothing on tables without the attribute (DWL-08, Performance).
-- Not yet (DWL-08 phase 4): the replicated mode.
 
 ---
 
@@ -1184,13 +1212,16 @@ SELECT ID, KIND, TABLE_SCHEMA, TABLE_NAME, FORCE_LIVE, ROWS_CHANGED,
 
 One row per `duckdb_history_delete` / `duckdb_history_update` applied on
 this server (section 8), from `lake.__mysql.history_requests`: `MODE`
-(`local`), `KIND` (`DELETE`, `UPDATE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
+(`local`, `replicated`), `KIND` (`DELETE`, `UPDATE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
 `LIVE_ROWS_CHANGED` (live rows changed with force: the copy became
 `DIVERGED`), `STATE` (`done`, `undone`, `final`, `final (purge)`,
 `final (DDL)`, ...), `UNDO_MODE` (`table`, `skipped (session)`, `none`,
 `none (live rows)`), `UNDO_UNTIL` (end of the undo window; NULL without
 undo), `REQUESTED_BY` (user@host), `REQUESTED_AT`,
-`STATEMENT` (as written). Needs the PROCESS privilege, like
+`STATEMENT` (as written), `GTID` and `REQUEST_KEY` (replicated requests:
+the request's transaction and the source's key, the same on every server;
+the `ID` is each server's own).
+Needs the PROCESS privilege, like
 `DUCKDB_TABLES`.
 
 Tables with `SECONDARY_ENGINE=duckdb` that are not loaded have no row; a
@@ -1379,6 +1410,7 @@ Test helpers (progress you can watch, clean stop): `duckdb_test_helpers.sql`.
 | `duckdb_offload_float_aggregates` | session, global, `SET_VAR` | yes | APPROXIMATE | APPROXIMATE, REFUSE | SUM and AVG of FLOAT / DOUBLE: DuckDB adds in parallel in no fixed order, so the last digits can differ from InnoDB and between runs. APPROXIMATE runs them in DuckDB; REFUSE runs such queries on InnoDB (under FULL scope they fail). |
 | `duckdb_history_check_only` | session | yes | OFF | ON, OFF | SECONDARY_LOAD of a history table only checks that it can take over a history copy (adopt, reattach, resync) and always ends with an error giving the result. |
 | `duckdb_history_undo_max_retention_days` | global | yes | 1 | 1 - 3650 | Upper limit of the `history_undo_days` attribute (section 3, 8): an explicit SECONDARY_LOAD above it is refused, through DDL the value is capped. |
+| `duckdb_history_request_wait_timeout` | session | yes | 300 | 0 to 86400 (seconds) | How long `duckdb_history_delete` / `duckdb_history_update` wait for the binlog applier (0: no limit). Local mode: an error, nothing changed. Replicated mode: the result says `request pending` (the request is in the binary log; every server applies it). |
 | `duckdb_history_undo` | session | yes | ON | ON, OFF | OFF: this session's history requests keep no undo even on a table with `history_undo_days` (legal erasure); recorded in `DUCKDB_HISTORY_REQUESTS` and the error log. It cannot add undo to a table without the attribute. |
 | `duckdb_unload_history_confirm` | session | yes | OFF | ON, OFF | Allows SECONDARY_UNLOAD of a history table and `duckdb_discard_stale_copy` of a history copy (archived rows are deleted). |
 
@@ -1485,14 +1517,17 @@ such a CHAR value then misses them).
   partition first (`DELETE ... PARTITION (p)` in a tagged transaction), then
   drop it (TUTORIAL.md section 8).
 - Archived rows can be deleted and updated (`duckdb_history_delete`,
-  `duckdb_history_update` with constant values, local mode), with undo on
-  tables that have `history_undo_days`; not yet changed on every server at
-  once (DWL-08 phase 4).
+  `duckdb_history_update`) with constant values only, locally or on every
+  server; undo is per server.
+- A `SECONDARY_UNLOAD` of a history table replicates, and stops the
+  replica's SQL thread there (`duckdb_unload_history_confirm` is a session
+  variable, not sent with the statement). Unload on the source with
+  `sql_log_bin = 0` and on each replica separately, or drop the table.
 - The lake file does not shrink by itself: DuckDB reuses the space of
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 48 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 51 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

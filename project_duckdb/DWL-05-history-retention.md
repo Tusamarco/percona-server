@@ -181,8 +181,8 @@ for a session that inherits FULL from the global value.
   (the tag stays in effect for the session until then).
 - Archived rows cannot be reached by DML (InnoDB does not have them):
   deleting or correcting them is DWL#8 (`duckdb_history_delete`,
-  `duckdb_history_update`, undo per table; phases 1-3 done 2026-11-28/29,
-  the replicated mode next).
+  `duckdb_history_update`, undo per table, local or replicated; done
+  2026-11-28/29).
 
 ## Test Plan
 

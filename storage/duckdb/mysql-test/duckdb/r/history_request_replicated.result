@@ -1,0 +1,94 @@
+call mtr.add_suppression("Plugin duckdb reported: 'history request on .* without undo");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+CREATE TABLE hr (id INT PRIMARY KEY, flag INT NOT NULL DEFAULT 0,
+note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, status ENUM('new','old','gone'),
+amount DECIMAL(10,2), ts TIMESTAMP NULL, b VARBINARY(8))
+SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 1}';
+INSERT INTO hr VALUES
+(1, 0, 'a', 'new', 1.00, '2019-01-01 00:00:00', 'v0'),
+(2, 0, 'b', 'new', 2.00, '2019-02-01 00:00:00', 'v1'),
+(3, 0, 'c', 'old', 3.00, '2019-03-01 00:00:00', 'v2'),
+(4, 0, 'd', 'new', 4.00, '2019-04-01 00:00:00', 'v3'),
+(5, 0, 'e', 'new', 5.00, '2023-01-01 00:00:00', 'v4');
+ALTER TABLE hr SECONDARY_LOAD;
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hr WHERE id <= 4;
+SET gtid_next = 'AUTOMATIC';
+# a replicated delete and update, applied by the applier
+SELECT duckdb_history_delete('DELETE FROM hr WHERE id = 1', FALSE, TRUE) AS result;
+result
+request <n>: 1 rows deleted (replicated); undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET SESSION time_zone = '+02:00';
+SELECT duckdb_history_update('UPDATE hr SET flag = 1, note = ''It''''s Obsolète'', status = ''gone'', amount = 12.5, ts = ''2021-06-01 10:00:00'', b = ''q''''z'' WHERE id IN (2, 3)', FALSE, TRUE) AS result;
+result
+request <n>: 2 rows updated (replicated); undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET SESSION time_zone = SYSTEM;
+# replicate FALSE is local mode
+SELECT duckdb_history_count('DELETE FROM hr WHERE id = 4', FALSE) AS would_delete;
+would_delete
+1
+# each request wrote one transaction of its own to the binary log
+logged
+1
+SELECT kind, db, tbl, force_live, with_undo, requested_by FROM __duckdb.history_requests ORDER BY id;
+kind	db	tbl	force_live	with_undo	requested_by
+DELETE	test	hr	0	1	root@localhost
+UPDATE	test	hr	0	1	root@localhost
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, status, status + 0 AS idx, amount, ts, b FROM hr ORDER BY id;
+id	flag	note	status	idx	amount	ts	b
+2	1	It's Obsolète	gone	3	12.50	2021-06-01 11:00:00	q'z
+3	1	It's Obsolète	gone	3	12.50	2021-06-01 11:00:00	q'z
+4	0	d	new	1	4.00	2019-04-01 00:00:00	v3
+5	0	e	new	1	5.00	2023-01-01 00:00:00	v4
+SELECT id FROM hr WHERE note = 'it''s obsolete' ORDER BY id;
+id
+2
+3
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# undo is per server, by this server's ids (newest first)
+result
+request <n> undone: 2 rows restored
+result
+request <n> undone: 1 rows restored
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, status, amount, ts, b FROM hr ORDER BY id;
+id	flag	note	status	amount	ts	b
+1	0	a	new	1.00	2019-01-01 00:00:00	v0
+2	0	b	new	2.00	2019-02-01 00:00:00	v1
+3	0	c	old	3.00	2019-03-01 00:00:00	v2
+4	0	d	new	4.00	2019-04-01 00:00:00	v3
+5	0	e	new	5.00	2023-01-01 00:00:00	v4
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# the applier restarts from its position: nothing applied twice
+SET GLOBAL duckdb_enable = OFF;
+SET GLOBAL duckdb_enable = ON;
+new_records
+0
+# refusals
+SET SESSION sql_log_bin = 0;
+SELECT duckdb_history_delete('DELETE FROM hr WHERE id = 4', FALSE, TRUE);
+ERROR HY000: duckdb_history_delete UDF failed; replicated mode with sql_log_bin = 0: the request would not reach the other servers
+SET SESSION sql_log_bin = 1;
+SET GLOBAL read_only = ON;
+SELECT duckdb_history_delete('DELETE FROM hr WHERE id = 4', FALSE, TRUE);
+ERROR HY000: duckdb_history_delete UDF failed; replicated mode on a read-only server: run it on the source
+SET GLOBAL read_only = OFF;
+SELECT duckdb_history_count('DELETE FROM hr WHERE id = 4', FALSE, TRUE);
+ERROR HY000: Can't initialize function 'duckdb_history_count'; duckdb_history_count(statement, force): two arguments
+# the request table is written by the plugin only (deletes allowed)
+INSERT INTO __duckdb.history_requests (request_key, kind, db, tbl, force_live, with_undo, rowid_sql, sets_sql, columns_sql, stmt, requested_by) SELECT request_key, kind, db, tbl, force_live, with_undo, rowid_sql, sets_sql, columns_sql, stmt, requested_by FROM __duckdb.history_requests LIMIT 1;
+ERROR HY000: the tables of __duckdb are written by the DuckDB plugin only (use duckdb_history_delete / duckdb_history_update with replicate TRUE)
+UPDATE __duckdb.history_requests SET force_live = 1;
+ERROR HY000: the tables of __duckdb are written by the DuckDB plugin only (use duckdb_history_delete / duckdb_history_update with replicate TRUE)
+DELETE FROM __duckdb.history_requests;
+n	REQUESTED_AT	MODE	KIND	ROWS_CHANGED	STATE	UNDO_MODE	has_gtid	STATEMENT
+1	<time>	replicated	DELETE	1	undone	table	1	DELETE FROM hr WHERE id = 1
+2	<time>	replicated	UPDATE	2	undone	table	1	UPDATE hr SET flag = 1, note = 'It''s Obsolète', status = 'gone', amount = 12.5, ts = '2021-06-01 10:00:00', b = 'q''z' WHERE id IN (2, 3)
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE hr SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE hr;
+DROP DATABASE __duckdb;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;

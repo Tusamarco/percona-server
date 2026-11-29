@@ -139,6 +139,11 @@ class OpenTransaction {
 bool commit_batch(Lake::Connection &con, const Batch &batch, bool debug_log,
                   CommitStats *stats, std::string *err);
 
+/** Writes the applied position inside the caller's open DuckDB transaction
+    (a replicated history request commits it with its change, DWL#8). */
+bool write_applied_position(duckdb_connection c, const BinlogPos &pos,
+                            const std::string &gtid, std::string *err);
+
 /** Replaces the applied position (repoint), in its own transaction. */
 bool store_applied_position(Lake::Connection &con, const BinlogPos &pos,
                             const std::string &gtid, std::string *err);

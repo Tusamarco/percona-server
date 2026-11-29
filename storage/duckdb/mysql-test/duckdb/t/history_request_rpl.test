@@ -1,0 +1,129 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#8 phase 4 (2026-11-29): replicated history requests from a source to
+# a replica, each with its own lake. The replica applies the request in binary log order with
+# the source's translation; undo and local requests stay on one server; a
+# replica without the copy records the request as failed and goes on.
+# SECONDARY_LOAD is replicated: the replica loads its copies from it.
+--source include/have_binlog_format_row.inc
+--let $rpl_skip_start_slave= 0
+--source include/rpl/init_source_replica.inc
+--source ../include/have_duckdb.inc
+--connection slave
+--source ../include/have_duckdb.inc
+call mtr.add_suppression("Plugin duckdb reported: 'replicated history request .* not applied here");
+call mtr.add_suppression("Plugin duckdb reported: 'history request on .* without undo");
+--connection master
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+
+CREATE TABLE hr (id INT PRIMARY KEY, flag INT NOT NULL DEFAULT 0,
+  note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, ts TIMESTAMP NULL)
+  SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 1}';
+INSERT INTO hr VALUES (1, 0, 'a', '2019-01-01 00:00:00'), (2, 0, 'b', '2019-02-01 00:00:00'),
+  (3, 0, 'c', '2019-03-01 00:00:00'), (4, 0, 'd', '2023-01-01 00:00:00');
+CREATE TABLE only_src (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO only_src VALUES (1), (2);
+ALTER TABLE hr SECONDARY_LOAD;
+ALTER TABLE only_src SECONDARY_LOAD;
+--source include/rpl/sync_to_replica.inc
+--echo # the replica drops its copy of only_src
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE only_src SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.DUCKDB_TABLES ORDER BY 1;
+--let $rbase= `SELECT COALESCE(MAX(ID), 0) FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
+
+--connection master
+--let $sbase= `SELECT COALESCE(MAX(ID), 0) FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hr WHERE id <= 3;
+DELETE FROM only_src;
+SET gtid_next = 'AUTOMATIC';
+--source ../include/wait_applier.inc
+--source include/rpl/sync_to_replica.inc
+--source ../include/wait_applier.inc
+
+--echo # on the source: replicated delete and update, then a local one
+--connection master
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hr WHERE id = 1', FALSE, TRUE) AS result;
+SET SESSION time_zone = '+05:00';
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_update('UPDATE hr SET flag = 1, note = ''Obsolète'', ts = ''2021-06-01 10:00:00'' WHERE id = 2', FALSE, TRUE) AS result;
+SET SESSION time_zone = SYSTEM;
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_update('UPDATE hr SET flag = 9 WHERE id = 3', FALSE) AS local_result;
+--echo # a table the replica has no copy of
+--replace_regex /request [0-9]+/request <n>/
+SELECT duckdb_history_delete('DELETE FROM only_src WHERE id = 1', FALSE, TRUE) AS result;
+
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, ts FROM hr ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+--source include/rpl/sync_to_replica.inc
+--source ../include/wait_applier.inc
+
+--echo # on the replica: the replicated requests, not the local one
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, ts FROM hr ORDER BY id;
+SELECT note FROM hr WHERE note = 'obsolete';
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+--replace_column 2 <time>
+--disable_query_log
+--eval SELECT ID - $rbase AS n, REQUESTED_AT, MODE, KIND, TABLE_NAME, ROWS_CHANGED, STATE, UNDO_MODE, GTID IS NOT NULL AS has_gtid, REQUESTED_BY FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID > $rbase ORDER BY ID
+--enable_query_log
+SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'duckdb_apply_reader_state';
+
+--echo # undo on the replica changes the replica only
+--let $upd= `SELECT ID FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID > $rbase AND KIND = 'UPDATE'`
+--replace_regex /request [0-9]+/request <n>/
+--disable_query_log
+--eval SELECT duckdb_history_undo($upd) AS result
+--enable_query_log
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hr ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+--connection master
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hr ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+--replace_column 2 <time>
+--disable_query_log
+--eval SELECT ID - $sbase AS n, REQUESTED_AT, MODE, KIND, TABLE_NAME, ROWS_CHANGED, STATE, UNDO_MODE, GTID IS NOT NULL AS has_gtid FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID > $sbase ORDER BY ID
+--enable_query_log
+
+--echo # cleanup (a replicated SECONDARY_UNLOAD of a history table needs
+--echo # duckdb_unload_history_confirm on the replica: dropped instead)
+DROP TABLE hr, only_src;
+DROP DATABASE __duckdb;
+--disable_query_log
+SET SESSION duckdb_unload_history_confirm = ON;
+SET GLOBAL duckdb_discard_stale_copy = 'test.hr';
+SET GLOBAL duckdb_discard_stale_copy = 'test.only_src';
+SET SESSION duckdb_unload_history_confirm = OFF;
+--enable_query_log
+--source include/rpl/sync_to_replica.inc
+--disable_query_log
+SET SESSION duckdb_unload_history_confirm = ON;
+SET GLOBAL duckdb_discard_stale_copy = 'test.hr';
+SET SESSION duckdb_unload_history_confirm = OFF;
+--enable_query_log
+SELECT COUNT(*) AS copies FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+--connection master
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;
+--source include/rpl/deinit.inc

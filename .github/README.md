@@ -110,7 +110,7 @@ The function-by-function version of both paths is in the
 | `SECONDARY_LOAD` / `UNLOAD`, detach and reattach, history copies (DWL-03) | done |
 | Binlog applier: DML, large transactions, DDL follow-up, compressed payloads (DWL-04) | done |
 | History retention, tagged purges, LIVE/FULL scope (DWL-05) | done |
-| History maintenance: `duckdb_history_delete` / `duckdb_history_update` on archived rows, local or replicated, with undo (DWL-08) | in progress: phases 1-3 done (`duckdb_history_delete`, `duckdb_history_update`, `duckdb_history_count`, undo per table, local mode, 2026-11-28/29); replicated mode next |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update` on archived rows, local or replicated, with undo (DWL-08) | done (`duckdb_history_delete`, `duckdb_history_update`, `duckdb_history_count`, undo per table, local and replicated mode, 2026-11-28/29) |
 | From POC to beta and GA: SQL coverage, crash safety and consistency check, apply throughput, resource governance, storage space, backup, CI, target release; then history completion, types, security, observability, packaging, upgrades, operations guide (DWL-09 … DWL-23) | planned — [worklog index](/project_duckdb/worklog-index.md) |
 | Query offload: expressions, joins, subqueries, derived tables, views, CTEs, UNION / INTERSECT / EXCEPT, LIKE, collations, prepared statement parameters and variables, CAST / CONVERT, DATE_FORMAT, NOW() and the other clock functions (DWL-06) | done for the POC; the remaining SQL (window functions, ROLLUP, `_ci` LIKE, GROUP_CONCAT, ...) is [DWL-09](/project_duckdb/DWL-09-sql-coverage-extension.md) |
 | JSON and spatial columns (loaded; the column itself, IS NULL and COUNT offloaded) | done |
@@ -118,7 +118,7 @@ The function-by-function version of both paths is in the
 | Performance work against AliSQL and MariaDB: native DuckDB storage (`repository.duckdb`), correlated subqueries as LATERAL, NOT EXISTS / EXISTS inside OR as anti / semi joins, fewer casts, CHAR compared without rtrim | done (2026-11-25/26) — see [Performance](#performance) |
 | FULL scope guard (DWL-07) | done |
 | TPC-H, 22 queries (correctness check at scale factor 0.01) | **22 of 22 offloaded with identical results**, none wrong — [details](/project_duckdb/tpch/README.md); all 22 also run offloaded in HammerDB TPROC-H at scale factor 100 on a release build |
-| Tests | 48 MTR tests, each offloaded query run with offload OFF and FORCED and the results compared; 43 unit tests |
+| Tests | 51 MTR tests (one with a source and a replica), each offloaded query run with offload OFF and FORCED and the results compared; 43 unit tests |
 
 Not yet supported:
 - Window functions, ROLLUP, GROUP_CONCAT.

@@ -68,7 +68,10 @@ bool run_statements_as(const std::vector<std::string> &setup,
                        std::string *err, unsigned *sql_errno);
 
 bool run_internal_statements(const std::vector<std::string> &statements,
-                             std::string *err, unsigned *sql_errno);
+                             std::string *err, unsigned *sql_errno,
+                             bool log_bin = false);
+/* log_bin = true (DWL#8 replicated history requests): the statements are
+   written to the binary log with their own GTID, so they replicate. */
 
 /**
   The THD is one of our internal sessions while run_internal_statements()

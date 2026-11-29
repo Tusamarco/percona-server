@@ -1,0 +1,67 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#8 phase 4 (2026-11-29): duckdb_history_request_wait_timeout. With the
+# applier held (debug point) a replicated request returns "pending" (it is
+# in the binary log) and is applied once the applier goes on; a local
+# request gives an error and changes nothing.
+--source include/have_debug.inc
+--source ../include/have_duckdb.inc
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+--connect (con_h, localhost, root,,test)
+
+SELECT @@SESSION.duckdb_history_request_wait_timeout AS default_seconds;
+CREATE TABLE hw (id INT PRIMARY KEY, note VARCHAR(10)) SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO hw VALUES (1, 'a'), (2, 'b'), (3, 'c');
+ALTER TABLE hw SECONDARY_LOAD;
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hw WHERE id <= 2;
+SET gtid_next = 'AUTOMATIC';
+--source ../include/wait_applier.inc
+
+--echo # the applier held before the replicated request
+SET SESSION duckdb_history_request_wait_timeout = 2;
+SET GLOBAL debug = '+d,duckdb_hold_history_request';
+--replace_regex /REQUEST_KEY [^)]+/REQUEST_KEY <key>/
+SELECT duckdb_history_delete('DELETE FROM hw WHERE id = 1', FALSE, TRUE) AS result;
+--echo # a local request waits for the same applier: error, nothing changed
+--error ER_UDF_ERROR
+SELECT duckdb_history_delete('DELETE FROM hw WHERE id = 2', FALSE);
+--let $key= `SELECT request_key FROM __duckdb.history_requests ORDER BY id DESC LIMIT 1`
+--disable_query_log
+--eval SELECT COUNT(*) AS applied_here FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE REQUEST_KEY = '$key'
+--enable_query_log
+
+--echo # the applier goes on: the request is applied (row 2, the local
+--echo # request's, is still there)
+SET GLOBAL debug = '-d,duckdb_hold_history_request';
+--source ../include/wait_applier.inc
+--disable_query_log
+--eval SELECT MODE, KIND, ROWS_CHANGED, STATE FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE REQUEST_KEY = '$key'
+--enable_query_log
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, note FROM hw ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+
+--disconnect con_h
+--connection default
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE hw SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE hw;
+DROP DATABASE __duckdb;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;
+--source ../include/cleanup.inc

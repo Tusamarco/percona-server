@@ -30,6 +30,7 @@
 #include "my_inttypes.h"
 #include "my_thread.h"
 #include "storage/duckdb/duckdb_applier.h"
+#include "storage/duckdb/duckdb_history_requests.h"  // ReplicatedRequest
 #include "storage/duckdb/duckdb_changes.h"
 #include "storage/duckdb/duckdb_ddl.h"
 #include "storage/duckdb/duckdb_lake.h"
@@ -178,6 +179,9 @@ class BinlogReader {
     TableBatches changes;
     /** Rows of loaded tables decoded in `changes`. */
     unsigned long long rows{0};
+    /** Replicated history requests (DWL#8 phase 4): rows written to
+        __duckdb.history_requests. */
+    std::vector<ReplicatedRequest> requests;
   };
 
   BinlogReader() = default;
@@ -222,6 +226,10 @@ class BinlogReader {
                       const mysql::binlog::event::Format_description_event &fde,
                       const BinlogPos &at, std::string *err);
   bool invalid_event(const char *what, const BinlogPos &at, std::string *err);
+  /** A row written to __duckdb.history_requests (DWL#8 phase 4). */
+  bool request_row(const TableInfo &info, const Row &row, std::string *err);
+  /** Ends a transaction that carries history requests: applies them. */
+  bool apply_requests(const BinlogPos &at, std::string *err);
   /** Ends the current transaction at `at` (after its last event). */
   bool end_transaction(bool commit, const BinlogPos &at, std::string *err);
   /**

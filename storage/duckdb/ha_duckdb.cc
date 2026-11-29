@@ -688,6 +688,13 @@ MYSQL_THDVAR_BOOL(history_undo, PLUGIN_VAR_OPCMDARG,
                   "INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS and the error "
                   "log.",
                   nullptr, nullptr, true);
+MYSQL_THDVAR_ULONG(history_request_wait_timeout, PLUGIN_VAR_OPCMDARG,
+                   "How long duckdb_history_delete / duckdb_history_update "
+                   "wait for the binlog applier, in seconds (0: no limit). "
+                   "Local mode: an error, nothing changed. Replicated mode: "
+                   "the result says the request is pending (it is in the "
+                   "binary log and every server applies it).",
+                   nullptr, nullptr, 300, 0, 86400, 0);
 MYSQL_THDVAR_BOOL(unload_history_confirm, PLUGIN_VAR_OPCMDARG,
                   "With ON, SECONDARY_UNLOAD of a history table and "
                   "duckdb_discard_stale_copy delete its archived rows, which "
@@ -745,6 +752,7 @@ SYS_VAR *duckdb_system_variables[] = {MYSQL_SYSVAR(enable),
                                       MYSQL_SYSVAR(max_concurrent_queries),
                                       MYSQL_SYSVAR(history_undo_max_retention_days),
                                       MYSQL_SYSVAR(history_undo),
+                                      MYSQL_SYSVAR(history_request_wait_timeout),
                                       MYSQL_SYSVAR(tmp_path),
                                       MYSQL_SYSVAR(executor_stack_size),
                                       MYSQL_SYSVAR(apply_debug_log),
@@ -1426,6 +1434,9 @@ unsigned history_undo_max_days() {
 }
 
 bool history_undo_enabled(THD *thd) { return THDVAR(thd, history_undo); }
+unsigned long history_request_wait_seconds(THD *thd) {
+  return THDVAR(thd, history_request_wait_timeout);
+}
 
 bool unload_history_confirmed(THD *thd) {
   return thd != nullptr && THDVAR(thd, unload_history_confirm);

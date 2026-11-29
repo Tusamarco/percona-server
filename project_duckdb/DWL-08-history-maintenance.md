@@ -1,10 +1,9 @@
 # DWL#8: History maintenance: duckdb_history_delete and duckdb_history_update
 
-Affects: Percona Server 9.7 — Status: in progress, part of the POC.
+Affects: Percona Server 9.7 — Status: done (2026-11-29), part of the POC.
 Design agreed 2026-11-28 (replaces the stored-procedure design of
-2026-11-27; undo revised 2026-11-29). Phases 1-3 done (2026-11-28/29:
-delete, update, dry run, undo per table, local mode); phase 4, the
-replicated mode, not started.
+2026-11-27; undo revised 2026-11-29). Phases 1-4 done (2026-11-28/29:
+delete, update, dry run, undo per table, local mode, replicated mode).
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -83,8 +82,9 @@ SELECT duckdb_history_delete('DELETE FROM shop.orders WHERE created_at < ''2020-
 | 2 `force` | FALSE: only archived rows (`__archived_at IS NOT NULL`); the live rows, which InnoDB also has, are never touched. TRUE: also the live rows of the copy (see "Force and exactness") |
 | 3 `replicate` (optional, default FALSE) | FALSE: this server's copy only, not in the binary log. TRUE: written to `__duckdb.history_requests`, binary-logged, applied by every server's applier |
 
-Result: one string, `request <id>: <n> rows deleted` / `updated`, or an
-error. Every request, local or replicated, is recorded in
+Result: one string, `request <id>: <n> rows deleted` / `updated` (with
+` (replicated)` in replicated mode, and the undo window when there is
+one), or an error. Every request, local or replicated, is recorded in
 `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS` on the server that applied it,
 with the time its undo window ends.
 
@@ -129,11 +129,21 @@ SELECT duckdb_history_count('DELETE FROM shop.orders WHERE created_at < ''2020-0
    applier meets it at its binary log position, commits its pending batch,
    and runs it in one DuckDB transaction with the applied position (crash
    safe: done once, never twice). The function waits for this server's
-   applier (`duckdb_offload_wait_timeout_ms`; after the timeout it returns
-   `request <id>: pending`).
-6. A replicated request whose table is not loaded on a server is skipped
-   there (`failed: <reason>` in that server's I_S table); the applier goes
-   on.
+   applier at most `duckdb_history_request_wait_timeout` seconds (session,
+   default 300, 0 = no limit; the session shows the wait in its stage), then
+   returns what this server did; after the timeout it returns `request
+   pending (replicated): ...` with the request key: not a failure, the
+   request is in the binary log and every server applies it when its
+   applier gets there. KILL QUERY also ends the wait, not the request. The
+   source applies its own request through its applier, like every replica.
+   Local mode waits for the binary log end under the same timeout; there a
+   timeout is an error and nothing changed (decided 2026-11-29, replacing
+   `duckdb_offload_wait_timeout_ms` of the design, whose 5 s default is
+   meant for read freshness).
+6. A replicated request whose table is not loaded on a server (or whose
+   copy was loaded after the request) is skipped there (`failed: <reason>`
+   in that server's I_S table, a warning in its error log); the applier
+   goes on. On the source this is the function's error.
 7. Undo, only on tables with `"history_undo_days"` and only for archived
    rows, unless the session has `duckdb_history_undo = OFF`: a delete marks
    the rows (`__deleted_by`) in the same DuckDB transaction as the record;
@@ -315,22 +325,32 @@ applied, local or replicated: undo is local data, never replicated
 ### Hidden schema
 
 `__duckdb` (created by the plugin's internal session at the first
-replicated request; the DDL replicates):
+replicated request; the DDL replicates). As implemented (2026-11-29):
 
 ```sql
 CREATE TABLE __duckdb.history_requests (
   id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  kind         ENUM('DELETE','UPDATE') NOT NULL,
+  request_key  VARCHAR(128) NOT NULL,      -- source server_uuid:time:counter
+  kind         VARCHAR(8) NOT NULL,        -- DELETE / UPDATE
+  db           VARCHAR(64) NOT NULL,
+  tbl          VARCHAR(64) NOT NULL,
+  force_live   TINYINT NOT NULL,
+  with_undo    TINYINT NOT NULL,           -- the source session's duckdb_history_undo
+  rowid_sql    LONGTEXT NOT NULL,          -- the rows, in DuckDB SQL (source's translation)
+  sets_sql     LONGTEXT NOT NULL,          -- UPDATE: "c" = <DuckDB literal>, ...
+  columns_sql  LONGTEXT NOT NULL,          -- UPDATE: the copy columns set
   stmt         LONGTEXT NOT NULL,          -- as the user wrote it
-  duckdb_sql   LONGTEXT NOT NULL,          -- translated on the source
-  force_live   BOOLEAN NOT NULL,
   requested_by VARCHAR(288) NOT NULL,
   requested_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
-) ENGINE = InnoDB;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 ```
 
-Only the plugin writes it (the guard refuses other writes); the applier
-reads only its insert events. Local requests never touch it.
+Only the plugin writes it: the guard refuses INSERT and UPDATE by anyone
+else (a row added by hand would be applied by every server); DELETE of old
+rows is allowed housekeeping, and the applier reads only its insert
+events. The plugin's session forces `binlog_format = ROW` and
+`binlog_row_image = FULL` for its write, whatever the global defaults.
+Local requests never touch it.
 
 ## Low Level Design
 
@@ -339,8 +359,10 @@ reads only its insert events. Local requests never touch it.
 | File | Change |
 |---|---|
 | `duckdb_history_requests.cc/.h` (new) | the functions (init / main / deinit), checks, translation request, local apply, undo, undo purge |
-| `duckdb_binlog_reader.cc` | insert events of `__duckdb.history_requests` become requests in the batch stream |
-| `duckdb_applier.cc` | applies a request: batch commit, undo rows, statement, record, position |
+| `duckdb_binlog_reader.cc` | insert events of `__duckdb.history_requests` become requests of their transaction (`request_row()`); at its end the pending batch is committed and each request applied (`apply_requests()`) |
+| `duckdb_history_requests.cc` | `history_apply_replicated()`: one DuckDB transaction with the change, the record and the applied position |
+| `duckdb_applier.cc` | `write_applied_position()`: the position inside the caller's transaction |
+| `duckdb_session.cc` | `run_internal_statements(..., log_bin)`: an internal session that is binary-logged |
 | `duckdb_binlog_reader.cc` (loop) | about hourly when idle, the end of the undo windows that passed (`history_expire_due()`) |
 | `duckdb_registry.cc` | `lake.__mysql.history_requests` (record), state `DIVERGED`, per table `history_undo_days` and "has marked rows" |
 | `duckdb_load.cc` | attribute `history_undo_days` (checked against the global maximum), hidden column `__deleted_by` |
@@ -351,10 +373,12 @@ reads only its insert events. Local requests never touch it.
 
 ### Records in the lake
 
-- `lake.__mysql.history_requests`: id (local ids and replicated ids in
-  separate ranges), GTID (replicated), mode, table, kind, force, rows,
-  state (`done`, `failed: ...`, `undone`, `final`), time, end of the undo
-  window (NULL without undo).
+- `lake.__mysql.history_requests`: id (this server's own sequence, local
+  and replicated requests alike: ids differ between servers), mode, table,
+  kind, force, rows, state (`done`, `failed: ...`, `undone`, `final`),
+  time, undo mode, end of the undo window (NULL without undo), and for
+  replicated requests the GTID and the source's request key (columns added
+  by migration to older lakes).
 - `__deleted_by` in a history copy with undo: the request that deleted
   the row, NULL otherwise.
 - `lake.__mysql.undo_<id>` (updates with undo only): row key and the old
@@ -382,7 +406,7 @@ next:
 | 1 | `duckdb_history_delete`, local mode, `force` FALSE and TRUE (`DIVERGED` state, no offload until a reload), every refusal, `DUCKDB_HISTORY_ADMIN`, the request log, `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`, status counters; `duckdb_history_count` (dry run, same translation) | done 2026-11-28, MTR `history_request_local` |
 | 2 | `duckdb_history_update` with constant SET values (weights, ENUM / SET indexes) | done 2026-11-29, MTR `history_request_update` |
 | 3 | Undo (revised 2026-11-29): table attribute `history_undo_days`, `duckdb_history_undo_max_retention_days` (default 1), session `duckdb_history_undo`, marks for deletes, narrow before-images for updates, no undo of live rows, `duckdb_history_undo`, `duckdb_history_undo_purge`, end of the window by the applier, undo-only attribute change without refresh, performance check | done 2026-11-29, MTR `history_request_undo` |
-| 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | next (not started) |
+| 4 | Replicated mode (third argument) through `__duckdb.history_requests` and the binary log | done 2026-11-29, MTR `history_request_replicated`, `history_request_rpl`, `history_request_wait` |
 
 ## Phase 1 as implemented (2026-11-28)
 
@@ -433,7 +457,8 @@ next:
   appended to a temporary table and `UPDATE lake.db.t AS tgt SET c = v.c,
   "__w_c" = v."__w_c", ... FROM v WHERE tgt.rowid IN (<rows>)` (plus
   `__archived_at IS NOT NULL` with force FALSE); the request is recorded
-  with kind `UPDATE`.
+  with kind `UPDATE`. (Phase 4 replaced the temporary table in the UPDATE
+  by DuckDB literals of the same values, for both modes.)
 - MTR `history_request_update` compares the updated archived rows with an
   InnoDB table storing the same values (accented `_ci` text and its weight,
   ENUM and its index, CHAR with trailing spaces, DECIMAL, a leap-day DATE,
@@ -485,6 +510,54 @@ next:
 - `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS` adds `UNDO_MODE` and
   `UNDO_UNTIL` (`UNDO` is a reserved word).
 
+## Phase 4 as implemented (2026-11-29)
+
+- One change path for both modes: `ChangeSpec` (table, rows as DuckDB SQL,
+  SET as DuckDB literals, force, the session's undo choice, statement,
+  requester) and `apply_change()`, which runs inside an open DuckDB
+  transaction under `apply_mutex` and checks this server's copy (loaded,
+  `retain_history`, undo attribute, marks). Local mode calls it from the
+  function; replicated mode from the applier on every server.
+- UPDATE values as literals (`literal_sets()`): the chunk the capture
+  built (phase 2) goes into a temporary table, and each value is printed as
+  DuckDB SQL that gives it back exactly: `from_hex('...')` for BLOB columns
+  (weights, binary strings), `CAST('<text>' AS <type>)` for the others,
+  NULL as NULL. Local mode uses the same literals (the phase 2 `UPDATE ...
+  FROM` the temporary table is gone), so `history_request_update` checks
+  them against InnoDB too.
+- Replicated write: checks first (binary log on, `sql_log_bin` on, server
+  not `read_only` / `super_read_only`), the translation in the caller's
+  session as in local mode, then a plugin thread runs an internal session
+  with the binary log on (`run_internal_statements(..., log_bin = true)`):
+  `CREATE DATABASE / TABLE IF NOT EXISTS`, and the INSERT with every string
+  as a hex literal (`_utf8mb4 0x...`, independent of `sql_mode` and
+  character sets). The request is its own transaction with its own GTID.
+- The reader stores the Table_map of `__duckdb.history_requests` although
+  it has no copy, decodes its WRITE_ROWS into `ReplicatedRequest`s, and at
+  the end of the transaction commits the pending batch, then for each
+  request runs `history_apply_replicated()`: BEGIN, `apply_change()` (or,
+  when this copy cannot take it, a `failed: <reason>` record), the applied
+  position and GTID, COMMIT. The applier's position moves with it, so a
+  restart never applies a request twice (MTR: `duckdb_enable` OFF / ON, no
+  new record).
+- The source's function then waits for its own applier (at most
+  `duckdb_history_request_wait_timeout`) and reads the local record by
+  request key: `done` gives the result, anything else an error; a timeout
+  gives `request pending (replicated): ... (REQUEST_KEY <key>)`. A debug
+  point (`duckdb_hold_history_request`) holds the applier for MTR.
+  Counters: the appliers count replicated requests (once per server), the
+  function counts local ones.
+- Undo stays per server: each server marks or keeps its own before-image
+  under its own id; `duckdb_history_undo(<id>)` takes this server's id
+  (`INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS.GTID` links the records of
+  one request across servers).
+- The I_S table adds `GTID` and `REQUEST_KEY` (the source's key, the same
+  on every server); `STATE` is up to 512 characters (failure reasons).
+- Crash tests are DWL-10 (beta), as agreed: its crash points include a
+  history request and its undo. By design the request and the position
+  are in one DuckDB transaction, so a crash leaves both or neither, as for
+  every batch.
+
 ## Test Plan
 
 MTR suite `duckdb`:
@@ -494,8 +567,21 @@ MTR suite `duckdb`:
 2. `history_request_local`: purge rows (tagged), delete archived rows
    locally, update a flag on archived rows; FULL shows it, LIVE identical
    to InnoDB; the binary log has no event for it.
-3. `history_request_replicated`: the request row in the binary log; the
-   applier applies it in order between two changes of the same batch.
+3. `history_request_replicated` (one server): replicated delete and update
+   (accented `_ci` text, ENUM, DECIMAL, TIMESTAMP in a session time zone, a
+   binary string with a quote) applied by the server's own applier; each
+   request one GTID; the rows in `__duckdb.history_requests`; undo by local
+   id; no double apply after an applier restart; refusals (`sql_log_bin =
+   0`, `read_only`, three arguments to the dry run); the guard refuses
+   INSERT / UPDATE on `__duckdb` and allows DELETE.
+3c. `history_request_wait` (debug build): with the applier held, a
+   replicated request returns `pending` and is applied when the applier
+   goes on; a local request times out with an error and changes nothing.
+3b. `history_request_rpl` (source and replica, each with its own lake): the
+   replica applies the source's replicated requests with identical values,
+   not its local one; a table the replica has no copy of is recorded
+   `failed: ...` there and the applier goes on; undo on the replica leaves
+   the source unchanged.
 4. `history_request_force`: TRUE on live rows: copy `DIVERGED`, offload
    refused, reload restores it.
 5. `history_request_collation`: a WHERE on a `_ci` column with trailing
@@ -508,6 +594,5 @@ MTR suite `duckdb`:
    without the attribute delete at once; live rows with force never
    undoable; the attribute above the global maximum refused; an undo-only
    attribute change without a refresh; `duckdb_history_undo_rows_final`.
-7. Manual: a replica applies a replicated request and ignores a local one
-   made on the source; crash between request and commit (debug point)
-   runs it once.
+7. Crash between request and commit (debug point) runs it once: in
+   DWL-10's crash tests (beta).

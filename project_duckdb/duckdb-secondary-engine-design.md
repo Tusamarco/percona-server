@@ -638,7 +638,7 @@ With history retention, DuckDB is no longer a disposable copy: it holds the only
 - Unload: discarding history (SECONDARY_UNLOAD of a history table, or removing a stale copy) requires `SET SESSION duckdb_unload_history_confirm = ON`, because it destroys data that exists nowhere else. Lake data is never deleted implicitly; archived rows are deleted or changed only on request, with `duckdb_history_delete` / `duckdb_history_update` (DWL#8: `DUCKDB_HISTORY_ADMIN`, WHERE required, one server at a time, recorded in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`).
 - Binlog retention: if binlog files are purged before the applier has read them, the copy has a gap. The plugin cannot block binlog purge without core changes, so it detects the gap, names the affected tables and stops (`duckdb_apply_gap_action=STOP`) or continues at the first available binary log; the tables are reloaded and `duckdb_apply_start_position` restarts the applier.
 
-### History maintenance (DWL#8, in progress, part of the POC)
+### History maintenance (DWL#8, done, part of the POC)
 
 Archived rows can be changed only by the plugin: InnoDB does not have them.
 Design agreed 2026-11-28 (DWL-08). Phase 1 done 2026-11-28:
@@ -647,7 +647,7 @@ the `DIVERGED` state, the request log. Phase 2 done 2026-11-29:
 `duckdb_history_update` with constant values stored as a load stores
 them. Phase 3 done 2026-11-29: undo per table (attribute, row marks,
 measured cost +3% to +14% on FULL queries during the window for a
-clustered delete). The replicated mode follows.
+clustered delete). Phase 4 done 2026-11-29: the replicated mode.
 
 - Two loadable functions registered by the plugin, available as soon as
   it is loaded, in every database: `SELECT duckdb_history_delete('DELETE
@@ -660,8 +660,11 @@ clustered delete). The replicated mode follows.
 - Local by default: this server's copy only, not in the binary log, so the
   DBA runs it server by server and can stop after the first.
   `replicate = TRUE`: a plugin session writes the request to
-  `__duckdb.history_requests` (own GTID), and every server's applier
-  applies it at that position.
+  `__duckdb.history_requests` (own GTID), and every server's applier, the
+  source's included, applies it at that position with the source's
+  translation (rows and SET values as DuckDB SQL), in one DuckDB
+  transaction with its applied position; a server without the copy
+  records it as failed and goes on.
 - Undo (revised 2026-11-29): only on tables with the attribute
   `"history_undo_days": N` (N up to `duckdb_history_undo_max_retention_days`,
   default 1), never for live rows. A delete marks the archived rows
@@ -678,7 +681,7 @@ clustered delete). The replicated mode follows.
 - Resource limits: `duckdb_memory_limit` and `duckdb_threads` are mandatory and dynamic.
 - DDL on a base table without history invalidates the secondary copy and requires a reload; with history, see Durability of the history.
 - Observability (implemented): 51 status variables (2026-11-29; applier state and position, applied position and GTID, batches, changes, pieces, purges and archived rows, DDL refreshes / renames / failures, offloaded and refused queries with the last reason, guard counters, executor pool) and `INFORMATION_SCHEMA.DUCKDB_TABLES`; the optimizer trace and EXPLAIN notes for offload. Since 2026-11-20 also the apply lag in seconds and in bytes across files, a numeric applier state, DuckDB memory and spill, the total offloaded query time, and a PMM / Grafana dashboard with custom queries (`monitoring/`). Still to do: time split between decode and commit, lake size on disk (Phased plan, phase 3).
-- Testing (implemented): MTR suite `duckdb` (48 tests on 2026-11-29: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (43); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
+- Testing (implemented): MTR suite `duckdb` (51 tests on 2026-11-29, one with a source and a replica: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (43); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
 
 ## Build and source integration
 
@@ -738,7 +741,7 @@ Features:
 
 Also in the POC: build integration (Build and source integration), all variables except encryption, startup sequence and location checks, `duckdb_enable`, status variables for lag and offload.
 
-6. History maintenance (in progress, DWL#8; phases 1-3 done): `duckdb_history_delete` /
+6. History maintenance (done, DWL#8): `duckdb_history_delete` /
    `duckdb_history_update`, local by default or replicated, with undo.
 
 Out of the POC: encryption, `binlog_encryption`, DROP PARTITION as purge, the separate `orders_history` name, XtraBackup integration, compaction scheduling, write-and-read statements under FULL (rejected). Added to the POC during development: the freshness wait (`duckdb_offload_wait_applied`), DDL on loaded and history tables (refresh with archived rows kept), weight columns for every collation, the types YEAR / BIT / TIME / ENUM / SET, exact decimal division, `duckdb_offload_min_rows`, lake relocation, `INFORMATION_SCHEMA.DUCKDB_TABLES`, foreign keys.
@@ -1155,9 +1158,12 @@ history)
       for updates, never live rows, end of the window by the applier, an
       undo-only attribute change without refresh (MTR
       `history_request_undo`; cost measured in DWL-08).
-- [ ] Phase 4: replicated mode (third argument), the request written to
-      `__duckdb.history_requests` by a plugin session and applied by every
-      server's applier at its binary log position (DWL-08).
+- [x] Phase 4 (2026-11-29): replicated mode (third argument), the
+      request written to `__duckdb.history_requests` by a plugin session
+      and applied by every server's applier at its binary log position,
+      with the applied position in the same DuckDB transaction (MTR
+      `history_request_replicated`, `history_request_rpl` with a source
+      and a replica).
 
 **Leftovers of the 2026-11-18 review**
 - [x] B1: the DECIMAL first run materializes the whole result. Decided
@@ -1232,7 +1238,7 @@ Needed for general availability:
 | Packaging | One tarball; plugin size (about 1.5 GB with debug info, stripped release); ICU symbol clash between the server (ICU 77) and DuckDB's icu extension (hidden visibility, to test) | missing (DWL#21) |
 | Security and compliance | Encryption (designed, keyring component), erasure requests against history copies (a purge keeps the personal data), privileges reviewed | designed (DWL#19, DWL#17) |
 | Upgrade policy | DuckDB version upgrades and the storage format of the lake file (the one-time DuckLake migration exists since 2026-11-25) | missing (DWL#22) |
-| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 48 tests; 43 unit tests) (DWL#15) |
+| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 51 tests; 43 unit tests) (DWL#15) |
 | Documentation | Operations guide (sizing, monitoring, failure scenarios), beyond HOWTO and TUTORIAL | partial (DWL#23) |
 
 ### SQL gaps by priority

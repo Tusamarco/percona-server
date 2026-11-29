@@ -626,7 +626,9 @@ SELECT ID, KIND, ROWS_CHANGED, REQUESTED_BY, STATEMENT
   marked `DIVERGED` and its queries run on InnoDB until you load it again
   (`ALTER TABLE readings SECONDARY_LOAD`).
 - The change is made only on this server and is not in the binary log: run
-  the same call on each replica.
+  the same call on each replica. Or add `TRUE` as a third argument
+  (replicated mode): the request goes through the binary log and every
+  server with a copy of the table applies it.
 - A statement without WHERE is never run; ORDER BY, LIMIT, joins and
   subqueries are refused; inside an open transaction the call is refused.
 - UPDATE takes constant values and converts them as MySQL would; a value

@@ -844,10 +844,15 @@ bool BinlogReader::handle_event(const unsigned char *data, const BinlogPos &at,
       if (!ev.header()->get_is_valid())
         return invalid_event("Table_map", at, err);
       m_table_map[ev.m_table_id.id()] = {ev.m_dbnam, ev.m_tblnam};
+      // Replicated history requests (DWL#8 phase 4) are rows of this InnoDB
+      // table, which has no copy.
+      const bool requests =
+          ev.m_dbnam == kRequestsDb && ev.m_tblnam == kRequestsTable;
       // A copy: an unload may remove the registry entry at any time.
       TableState state;
-      if (!Registry::instance().snapshot(ev.m_dbnam, ev.m_tblnam, &state) ||
-          !state.usable())
+      if (!requests &&
+          (!Registry::instance().snapshot(ev.m_dbnam, ev.m_tblnam, &state) ||
+           !state.usable()))
         return false;
       TableInfo info;
       if (table_info(ev, &info, err)) {
@@ -1020,6 +1025,23 @@ bool BinlogReader::handle_rows(const char *buf,
   const auto info_it = m_table_info.find(ev.table_id());
   if (info_it == m_table_info.end()) return false;  // not a loaded table
   const TableInfo &info = info_it->second;
+  if (info.db == kRequestsDb && info.table == kRequestsTable) {
+    // A replicated history request: applied when its transaction ends. Only
+    // new rows are requests (deleting old ones is housekeeping).
+    if (ev.type() != bev::WRITE_ROWS_EVENT) return false;
+    const std::vector<uint8_t> &data = ev.rows();
+    const unsigned char *pos = data.data();
+    const unsigned char *end = pos + (data.empty() ? 0 : data.size() - 1);
+    Row row;
+    while (pos < end) {
+      if (decode_row(info, ev.after_columns(), &pos, end, &row, err) ||
+          request_row(info, row, err)) {
+        *err = std::string(kRequestsDb) + "." + kRequestsTable + ": " + *err;
+        return true;
+      }
+    }
+    return false;
+  }
   // A copy: an unload may remove the registry entry at any time.
   TableState state;
   if (!Registry::instance().snapshot(info.db, info.table, &state) ||
@@ -1405,6 +1427,101 @@ void BinlogReader::abandon_large(const char *why) {
   }
 }
 
+bool BinlogReader::request_row(const TableInfo &info, const Row &row,
+                               std::string *err) {
+  ReplicatedRequest rq;
+  bool have_key = false;
+  for (size_t i = 0; i < info.columns.size() && i < row.size(); i++) {
+    const std::string &name = info.columns[i].name;
+    const Value &v = row[i];
+    const std::string text = v.s;
+    const bool flag = (v.kind == Value::Kind::INT && v.i != 0) ||
+                      (v.kind == Value::Kind::UINT && v.u != 0);
+    if (name == "request_key") {
+      rq.key = text;
+      have_key = true;
+    } else if (name == "kind") {
+      rq.update = text == "UPDATE";
+    } else if (name == "db") {
+      rq.db = text;
+    } else if (name == "tbl") {
+      rq.tbl = text;
+    } else if (name == "force_live") {
+      rq.force = flag;
+    } else if (name == "with_undo") {
+      rq.undo_wanted = flag;
+    } else if (name == "rowid_sql") {
+      rq.rowid_sql = text;
+    } else if (name == "sets_sql") {
+      rq.sets = text;
+    } else if (name == "columns_sql") {
+      rq.columns = text;
+    } else if (name == "stmt") {
+      rq.stmt = text;
+    } else if (name == "requested_by") {
+      rq.requested_by = text;
+    }
+  }
+  if (!have_key || rq.db.empty() || rq.tbl.empty() || rq.rowid_sql.empty() ||
+      (rq.update && rq.sets.empty())) {
+    *err = "a request row without its key, table or statement (GTID " +
+           m_trx.gtid + ")";
+    return true;
+  }
+  m_trx.requests.push_back(std::move(rq));
+  return false;
+}
+
+// A transaction that wrote history requests (DWL#8 phase 4): the pending
+// batch is committed first, then each request is applied with the position
+// after the transaction, in the same DuckDB transaction.
+bool BinlogReader::apply_requests(const BinlogPos &at, std::string *err) {
+  if (m_large.open() || m_trx.relevant) {
+    // The plugin writes a request in a transaction of its own, and the
+    // guard refuses other writes to the table.
+    *err = "transaction " + m_trx.gtid +
+           " writes history requests and other changes to loaded tables";
+    return true;
+  }
+  if (commit_pending(err)) return true;
+  // MTR: holds the applier before a replicated request (the function's
+  // wait timeout).
+  DBUG_EXECUTE_IF("duckdb_hold_history_request", {
+    while (!m_stop && DBUG_EVALUATE_IF("duckdb_hold_history_request", true,
+                                       false))
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  });
+  {
+    std::lock_guard<std::mutex> apply(Lake::instance().apply_mutex());
+    for (const ReplicatedRequest &rq : m_trx.requests) {
+      if (m_con->execute(
+              [&](duckdb_connection c, std::string *e) {
+                return history_apply_replicated(c, rq, at, m_trx.gtid, e);
+              },
+              err)) {
+        *err = "replicated history request " + rq.key + ": " + *err;
+        return true;
+      }
+    }
+  }
+  m_batch.end = at;
+  if (!m_trx.gtid.empty()) m_batch.last_gtid = m_trx.gtid;
+  {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    m_transactions++;
+    m_last_gtid = m_trx.gtid;
+    m_applied = at;
+    if (!m_trx.gtid.empty()) m_applied_gtid = m_trx.gtid;
+    m_applied_time =
+        m_trx.local_time != 0 ? m_trx.local_time : now_micros();
+    m_pending_since = 0;
+    m_behind_since = 0;
+  }
+  m_last_commit = std::chrono::steady_clock::now();
+  m_trx = Trx();
+  return false;
+}
+
 bool BinlogReader::end_transaction(bool commit, const BinlogPos &at,
                                    std::string *err) {
   if (!commit) {
@@ -1412,6 +1529,7 @@ bool BinlogReader::end_transaction(bool commit, const BinlogPos &at,
     m_trx = Trx();
     return false;
   }
+  if (!m_trx.requests.empty()) return apply_requests(at, err);
   if (m_large.open()) return commit_large(at, err);
   if (m_trx.relevant) {
     const unsigned long long changes = count_changes(m_trx.changes);

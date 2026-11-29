@@ -2,11 +2,11 @@
 
 Copyright (c) 2026-present, Marco Tusa.
 
-Status on 2026-11-28. The proof of concept of DuckDB as a secondary engine
-for Percona Server 9.7 (branch `9.7-duckdb`) is complete except for one
-feature added to it late, history maintenance (DWL-08): its phases 1-3
-(deleting and updating archived rows, local mode, undo per table) are
-done, the replicated mode is next. This document says what was built, what it proves,
+Status on 2026-11-29. The proof of concept of DuckDB as a secondary engine
+for Percona Server 9.7 (branch `9.7-duckdb`) is complete: DWL-01 to DWL-08
+are done, the last being history maintenance (DWL-08: deleting and
+updating archived rows, locally or on every server through the binary log,
+with undo per table). This document says what was built, what it proves,
 what it does not do yet, and what comes next. Details are in the README,
 the design document and the worklogs.
 
@@ -38,7 +38,7 @@ submodules under `extra/duckdb`, `cmake/duckdb.cmake`, one line in
 | History retention: purges tagged `duckdb_avoid_purge` become archive marks; `duckdb_history_scope` LIVE / FULL, `DUCKDB_HISTORY_READER` | DWL-05 | done |
 | Query offload: translation to DuckDB SQL with MySQL's exact semantics or a named refusal (InnoDB answers) | DWL-06 | done for the POC scope |
 | FULL scope guard: a FULL query never falls back to InnoDB | DWL-07 | done |
-| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | phases 1-3 done (delete, update, dry run, undo per table, local mode, 2026-11-28/29); replicated mode next |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | done (delete, update, dry run, undo per table, local and replicated mode, 2026-11-28/29) |
 
 Added during the POC beyond the original scope: read-your-own-writes,
 DDL on loaded and history tables, collation weight columns for every
@@ -51,10 +51,10 @@ slots for concurrency, a spill directory, an `INFORMATION_SCHEMA` table,
 Performance Schema stages with progress, a PMM dashboard and a container
 image.
 
-In figures (2026-11-29): about 18,700 lines of C++ in 23 source files, 29
-system variables, 51 status variables, 48 MTR tests (every offloaded query
+In figures (2026-11-29): about 19,400 lines of C++ in 23 source files, 30
+system variables, 51 status variables, 51 MTR tests (every offloaded query
 run with offload OFF and FORCED and the results compared), 43 unit tests, a
-manual test plan of 43 sections with a results log.
+manual test plan of 44 sections with a results log.
 
 ## 3. Principles kept
 
@@ -78,7 +78,7 @@ manual test plan of 43 sections with a results log.
 - TPC-H, 22 queries in HammerDB's MySQL form: 22 of 22 offloaded with
   InnoDB's results (scale factor 0.01 check), and all 22 run offloaded in
   HammerDB TPROC-H at scale factor 100.
-- 48 MTR tests, among them 8 collations with edge strings (combining
+- 51 MTR tests (one with a source and a replica), among them 8 collations with edge strings (combining
   marks, ß, Turkish i, trailing spaces), client character sets other than
   utf8mb4, TIMESTAMP functions under several session time zones, DECIMAL
   overflow, generated columns, binary log safety, kill and concurrency.
@@ -157,14 +157,16 @@ performance review of 25-26 November. Per-query tables:
   not measured.
 - Backup only with the plugin stopped; no encryption; no systematic crash
   tests or consistency command.
-- Archived rows can be deleted and updated (local mode, constant values,
-  undo on tables that ask for it) but not yet changed on every server at
-  once (DWL-08 phase 4).
+- Archived rows can be deleted and updated with constant values only
+  (no `SET c = c + 1`); undo is per server and newest first.
+- A replicated `SECONDARY_UNLOAD` of a history table stops the replica's
+  SQL thread: `duckdb_unload_history_confirm` is a session variable and
+  does not travel with the statement (found 2026-11-29; to fix in beta).
 - Built and tested on Percona Server 9.7 only.
 
-## 7. What remains for the POC
+## 7. The last POC feature: history maintenance (done)
 
-DWL-08, history maintenance. Phase 1 is done (2026-11-28):
+DWL-08, history maintenance, done 2026-11-29. Phase 1 (2026-11-28):
 `duckdb_history_delete` and the dry run `duckdb_history_count`, as
 loadable functions, WHERE required, translated with MySQL's semantics and
 the caller's privileges, local mode, force (copy `DIVERGED` until a
@@ -172,8 +174,15 @@ reload), request log in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`.
 Phase 2 is done (2026-11-29): `duckdb_history_update` with constant
 values, stored exactly as a load stores them. Phase 3 is done
 (2026-11-29): undo, opt-in per table with `"history_undo_days"`, at most 1
-day by default, row marks instead of copies, never for live rows. Next:
-the replicated mode through the binary log (phase 4).
+day by default, row marks instead of copies, never for live rows. Phase 4
+is done (2026-11-29): the replicated mode, `replicate` TRUE as third
+argument. The request is a row of `__duckdb.history_requests` written by
+a plugin session with its own GTID; every server's binlog applier, the
+source's included, applies it at its binary log position, in one DuckDB
+transaction with its applied position, using the source's translation
+(SET values as exact DuckDB literals). A server without the copy records
+the request as failed and goes on (MTR `history_request_rpl`, source and
+replica).
 
 ## 8. From POC to beta and general availability
 

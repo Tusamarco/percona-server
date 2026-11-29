@@ -1,0 +1,109 @@
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+call mtr.add_suppression("Plugin duckdb reported: 'replicated history request .* not applied here");
+call mtr.add_suppression("Plugin duckdb reported: 'history request on .* without undo");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+CREATE TABLE hr (id INT PRIMARY KEY, flag INT NOT NULL DEFAULT 0,
+note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, ts TIMESTAMP NULL)
+SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 1}';
+INSERT INTO hr VALUES (1, 0, 'a', '2019-01-01 00:00:00'), (2, 0, 'b', '2019-02-01 00:00:00'),
+(3, 0, 'c', '2019-03-01 00:00:00'), (4, 0, 'd', '2023-01-01 00:00:00');
+CREATE TABLE only_src (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO only_src VALUES (1), (2);
+ALTER TABLE hr SECONDARY_LOAD;
+ALTER TABLE only_src SECONDARY_LOAD;
+include/rpl/sync_to_replica.inc
+# the replica drops its copy of only_src
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE only_src SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.DUCKDB_TABLES ORDER BY 1;
+TABLE_NAME
+hr
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hr WHERE id <= 3;
+DELETE FROM only_src;
+SET gtid_next = 'AUTOMATIC';
+include/rpl/sync_to_replica.inc
+# on the source: replicated delete and update, then a local one
+SELECT duckdb_history_delete('DELETE FROM hr WHERE id = 1', FALSE, TRUE) AS result;
+result
+request <n>: 1 rows deleted (replicated); undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET SESSION time_zone = '+05:00';
+SELECT duckdb_history_update('UPDATE hr SET flag = 1, note = ''Obsolète'', ts = ''2021-06-01 10:00:00'' WHERE id = 2', FALSE, TRUE) AS result;
+result
+request <n>: 1 rows updated (replicated); undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET SESSION time_zone = SYSTEM;
+SELECT duckdb_history_update('UPDATE hr SET flag = 9 WHERE id = 3', FALSE) AS local_result;
+local_result
+request <n>: 1 rows updated; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+# a table the replica has no copy of
+SELECT duckdb_history_delete('DELETE FROM only_src WHERE id = 1', FALSE, TRUE) AS result;
+result
+request <n>: 1 rows deleted (replicated)
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, ts FROM hr ORDER BY id;
+id	flag	note	ts
+2	1	Obsolète	2021-06-01 08:00:00
+3	9	c	2019-03-01 00:00:00
+4	0	d	2023-01-01 00:00:00
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+include/rpl/sync_to_replica.inc
+# on the replica: the replicated requests, not the local one
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, ts FROM hr ORDER BY id;
+id	flag	note	ts
+2	1	Obsolète	2021-06-01 08:00:00
+3	0	c	2019-03-01 00:00:00
+4	0	d	2023-01-01 00:00:00
+SELECT note FROM hr WHERE note = 'obsolete';
+note
+Obsolète
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+n	REQUESTED_AT	MODE	KIND	TABLE_NAME	ROWS_CHANGED	STATE	UNDO_MODE	has_gtid	REQUESTED_BY
+1	<time>	replicated	DELETE	hr	1	done	table	1	root@localhost
+2	<time>	replicated	UPDATE	hr	1	done	table	1	root@localhost
+3	<time>	replicated	DELETE	only_src	0	failed: test.only_src has no loaded DuckDB copy	NULL	1	root@localhost
+SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'duckdb_apply_reader_state';
+VARIABLE_VALUE
+idle
+# undo on the replica changes the replica only
+result
+request <n> undone: 1 rows restored
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hr ORDER BY id;
+id	flag	note
+2	0	b
+3	0	c
+4	0	d
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hr ORDER BY id;
+id	flag	note
+2	1	Obsolète
+3	9	c
+4	0	d
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+n	REQUESTED_AT	MODE	KIND	TABLE_NAME	ROWS_CHANGED	STATE	UNDO_MODE	has_gtid
+1	<time>	replicated	DELETE	hr	1	done	table	1
+2	<time>	replicated	UPDATE	hr	1	done	table	1
+3	<time>	local	UPDATE	hr	1	done	table	0
+4	<time>	replicated	DELETE	only_src	1	done	none	1
+# cleanup (a replicated SECONDARY_UNLOAD of a history table needs
+# duckdb_unload_history_confirm on the replica: dropped instead)
+DROP TABLE hr, only_src;
+Warnings:
+Warning	3877	DuckDB copy of test.hr kept and marked stale: it holds archived rows
+Warning	3877	DuckDB copy of test.only_src kept and marked stale: it holds archived rows
+DROP DATABASE __duckdb;
+include/rpl/sync_to_replica.inc
+SELECT COUNT(*) AS copies FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+copies
+0
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;
+include/rpl/deinit.inc

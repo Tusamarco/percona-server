@@ -1,0 +1,39 @@
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+SELECT @@SESSION.duckdb_history_request_wait_timeout AS default_seconds;
+default_seconds
+300
+CREATE TABLE hw (id INT PRIMARY KEY, note VARCHAR(10)) SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+INSERT INTO hw VALUES (1, 'a'), (2, 'b'), (3, 'c');
+ALTER TABLE hw SECONDARY_LOAD;
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hw WHERE id <= 2;
+SET gtid_next = 'AUTOMATIC';
+# the applier held before the replicated request
+SET SESSION duckdb_history_request_wait_timeout = 2;
+SET GLOBAL debug = '+d,duckdb_hold_history_request';
+SELECT duckdb_history_delete('DELETE FROM hw WHERE id = 1', FALSE, TRUE) AS result;
+result
+request pending (replicated): in the binary log, applied by each server when its applier reaches it; see INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS (REQUEST_KEY <key>)
+# a local request waits for the same applier: error, nothing changed
+SELECT duckdb_history_delete('DELETE FROM hw WHERE id = 2', FALSE);
+ERROR HY000: duckdb_history_delete UDF failed; the binlog applier did not reach the binary log end within duckdb_history_request_wait_timeout (2 s): nothing changed, try again
+applied_here
+0
+# the applier goes on: the request is applied (row 2, the local
+# request's, is still there)
+SET GLOBAL debug = '-d,duckdb_hold_history_request';
+MODE	KIND	ROWS_CHANGED	STATE
+replicated	DELETE	1	done
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, note FROM hw ORDER BY id;
+id	note
+2	b
+3	c
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE hw SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE hw;
+DROP DATABASE __duckdb;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;

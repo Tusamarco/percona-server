@@ -135,7 +135,8 @@ void session_thread_end(bool attached) {
 }
 
 bool run_internal_statements(const std::vector<std::string> &statements,
-                             std::string *err, unsigned *sql_errno) {
+                             std::string *err, unsigned *sql_errno,
+                             bool log_bin) {
   *sql_errno = 0;
   if (!srv_session_server_is_available()) {
     *err = "the server cannot run internal statements now";
@@ -162,8 +163,15 @@ bool run_internal_statements(const std::vector<std::string> &statements,
     *err = "cannot register the internal session";
     failed = true;
   }
-  if (!failed)
+  if (!failed && !log_bin)
     failed = run_one(session, "SET SESSION sql_log_bin = 0", err, sql_errno);
+  // Logged: as complete row events, whatever the global defaults, so every
+  // binlog applier can decode the rows (DWL#8 replicated requests).
+  if (!failed && log_bin)
+    failed =
+        run_one(session, "SET SESSION binlog_format = 'ROW'", err, sql_errno) ||
+        run_one(session, "SET SESSION binlog_row_image = 'FULL'", err,
+                sql_errno);
   for (const std::string &sql : statements) {
     if (failed) break;
     failed = run_one(session, sql, err, sql_errno);

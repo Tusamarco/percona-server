@@ -1464,6 +1464,23 @@ Needs restarts, so not in MTR (the query slots are: MTR `query_slots`).
    schema directory of the datadir, a world-writable directory, a path with
    a quote.
 
+## 44. Replicated history requests on real servers (DWL-08 phase 4, 2026-11-29)
+
+MTR covers a source and a replica (`history_request_rpl`). On real
+instances, in addition:
+
+1. Source and replica with the plugin, `log_replica_updates = ON` on the
+   replica, a `retain_history` table with `"history_undo_days": 1` loaded
+   on both, some rows purged with the `duckdb_avoid_purge` tag.
+2. On the source `SELECT duckdb_history_delete('DELETE FROM db.t WHERE
+   ...', FALSE, TRUE)`: the result ends with `(replicated)`; on both
+   servers `DUCKDB_HISTORY_REQUESTS` has a record with `MODE =
+   replicated`, the same `GTID`, `STATE = done`, and FULL queries give the
+   same rows.
+3. A replica with the replica SQL thread stopped during the request: the
+   source answers at once; after `START REPLICA` the replica applies it.
+4. Not run yet. (Crash safety of requests: DWL-10, beta.)
+
 ## Results log
 
 | Date | Build | Sections run | Result | Notes |
