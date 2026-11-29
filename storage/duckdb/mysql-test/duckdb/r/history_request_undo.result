@@ -1,0 +1,145 @@
+call mtr.add_suppression("Plugin duckdb reported: 'history request .* live rows");
+call mtr.add_suppression("Plugin duckdb reported: 'history request on .* without undo");
+call mtr.add_suppression("Plugin duckdb reported: '.*history_undo_days .* is above");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+# above the global maximum (1 day): an explicit load is refused
+CREATE TABLE big (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 5}';
+ALTER TABLE big SECONDARY_LOAD;
+ERROR HY000: history_undo_days 5 is above duckdb_history_undo_max_retention_days (1)
+DROP TABLE big;
+# undo needs retain_history
+CREATE TABLE plainu (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"history_undo_days": 1}';
+ALTER TABLE plainu SECONDARY_LOAD;
+ERROR HY000: history_undo_days requires "retain_history": true
+DROP TABLE plainu;
+CREATE TABLE hu (id INT PRIMARY KEY, flag INT, note VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)
+SECONDARY_ENGINE = duckdb
+SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 1}';
+INSERT INTO hu VALUES (1, 0, 'a'), (2, 0, 'b'), (3, 0, 'c'), (4, 0, 'd'), (5, 0, 'e'), (6, 0, 'f');
+ALTER TABLE hu SECONDARY_LOAD;
+SELECT TABLE_NAME, RETAIN_HISTORY, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+TABLE_NAME	RETAIN_HISTORY	HISTORY_UNDO_DAYS
+hu	YES	1
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hu WHERE id <= 4;
+SET gtid_next = 'AUTOMATIC';
+# delete with undo: rows marked, hidden from every query
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id <= 2', FALSE) AS result;
+result
+request <n>: 2 rows deleted; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hu ORDER BY id;
+id	flag	note
+3	0	c
+4	0	d
+5	0	e
+6	0	f
+SELECT COUNT(*) FROM hu WHERE note IN ('A', 'b', 'C', 'd');
+COUNT(*)
+2
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+SELECT duckdb_history_count('DELETE FROM hu WHERE id <= 4', FALSE) AS still_there;
+still_there
+2
+# update with undo: the old values kept
+SELECT duckdb_history_update('UPDATE hu SET flag = 9, note = ''Z'' WHERE id = 3', FALSE) AS result;
+result
+request <n>: 1 rows updated; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+# newest first
+SELECT duckdb_history_undo(<1>);
+ERROR HY000: duckdb_history_undo UDF failed; undo request <n> first: requests on a table are undone newest first
+SELECT duckdb_history_undo(<2>) AS result;
+result
+request <n> undone: 1 rows restored
+SELECT duckdb_history_undo(<1>) AS result;
+result
+request <n> undone: 2 rows restored
+SELECT duckdb_history_undo(<1>);
+ERROR HY000: duckdb_history_undo UDF failed; request <n> is undone
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hu ORDER BY id;
+id	flag	note
+1	0	a
+2	0	b
+3	0	c
+4	0	d
+5	0	e
+6	0	f
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# the session bypass: no undo, recorded
+SET SESSION duckdb_history_undo = OFF;
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 4', FALSE) AS result;
+result
+request <n>: 1 rows deleted; undo skipped (session: duckdb_history_undo = OFF)
+SET SESSION duckdb_history_undo = ON;
+SELECT duckdb_history_undo(<3>);
+ERROR HY000: duckdb_history_undo UDF failed; request <n> has no undo (its table has no history_undo_days, the session had duckdb_history_undo = OFF, or it changed live rows only)
+# live rows are never undoable (force): deleted at once, DIVERGED
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 6', TRUE) AS result;
+result
+request <n>: 1 rows deleted (1 live rows: the copy is DIVERGED until it is loaded again)
+SELECT duckdb_history_undo(<4>);
+ERROR HY000: duckdb_history_undo UDF failed; request <n> has no undo (its table has no history_undo_days, the session had duckdb_history_undo = OFF, or it changed live rows only)
+ALTER TABLE hu SECONDARY_LOAD;
+Warnings:
+Warning	3877	the live rows of test.hu are replaced with the InnoDB rows and its archived rows are kept; purges in a binary log range the applier did not read cannot be recovered
+# purge: final at once
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 3', FALSE) AS result;
+result
+request <n>: 1 rows deleted; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SELECT duckdb_history_undo_purge(<5>) AS result;
+result
+request <n> is final: 1 marked rows deleted
+SELECT duckdb_history_undo(<5>);
+ERROR HY000: duckdb_history_undo UDF failed; request <n> is final (purge)
+# end of the window, by the applier when idle
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 1', FALSE) AS result;
+result
+request <n>: 1 rows deleted; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+SET GLOBAL debug = '+d,duckdb_history_undo_expire_now';
+SET GLOBAL debug = '-d,duckdb_history_undo_expire_now';
+SELECT duckdb_history_undo(<6>);
+ERROR HY000: duckdb_history_undo UDF failed; request <n> is final
+# a DDL makes pending requests final (the copy is rebuilt without marks)
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 2', FALSE) AS result;
+result
+request <n>: 1 rows deleted; undo possible for 1 day(s): SELECT duckdb_history_undo(<n>)
+ALTER TABLE hu ADD COLUMN extra INT;
+n	STATE
+7	final (DDL)
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, extra FROM hu ORDER BY id;
+id	flag	note	extra
+5	0	e	NULL
+6	0	f	NULL
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+# an undo-only attribute change does not refresh the copy
+ALTER TABLE hu SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+SELECT TABLE_NAME, STATE, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+TABLE_NAME	STATE	HISTORY_UNDO_DAYS
+hu	LOADED	0
+# through DDL a value above the maximum is capped, not refused
+ALTER TABLE hu SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 9}';
+SELECT TABLE_NAME, STATE, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+TABLE_NAME	STATE	HISTORY_UNDO_DAYS
+hu	LOADED	1
+refreshes
+0
+# the request log
+n	KIND	REQUESTED_AT	UNDO_MODE	window_kept	STATE	ROWS_CHANGED
+1	DELETE	<time>	table	1	undone	2
+2	UPDATE	<time>	table	1	undone	1
+3	DELETE	<time>	skipped (session)	0	done	1
+4	DELETE	<time>	none (live rows)	0	done	1
+5	DELETE	<time>	table	1	final (purge)	1
+6	DELETE	<time>	table	1	final	1
+7	DELETE	<time>	table	1	final (DDL)	1
+rows_made_final
+3
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE hu SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE hu;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;

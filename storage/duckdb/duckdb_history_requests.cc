@@ -16,9 +16,11 @@
 #include "storage/duckdb/duckdb_history_requests.h"
 
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <exception>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -65,7 +67,19 @@ const char *history_requests_create_sql() {
          "NULL, stmt VARCHAR NOT NULL, duckdb_sql VARCHAR NOT NULL, "
          "rows_changed UBIGINT NOT NULL, live_rows_changed UBIGINT NOT NULL, "
          "state VARCHAR NOT NULL, requested_by VARCHAR NOT NULL, "
-         "requested_at TIMESTAMP NOT NULL)";
+         "requested_at TIMESTAMP NOT NULL, undo VARCHAR, undo_until "
+         "TIMESTAMP)";
+}
+
+const char *const *history_requests_migration_sql() {
+  // Undo (DWL#8 phase 3, 2026-11-29).
+  static const char *const statements[] = {
+      "ALTER TABLE lake.__mysql.history_requests ADD COLUMN IF NOT EXISTS "
+      "undo VARCHAR",
+      "ALTER TABLE lake.__mysql.history_requests ADD COLUMN IF NOT EXISTS "
+      "undo_until TIMESTAMP",
+      nullptr};
+  return statements;
 }
 
 namespace {
@@ -73,6 +87,9 @@ namespace {
 std::atomic<unsigned long long> g_requests{0};
 std::atomic<unsigned long long> g_rows{0};
 std::atomic<unsigned long long> g_failures{0};
+std::atomic<unsigned long long> g_rows_final{0};
+// Last expiry pass (steady clock, seconds); 0: none yet.
+std::atomic<long long> g_last_expiry{0};
 
 // ------------------------------------------------------------- statement
 // The statement is split only far enough to find its table and its WHERE
@@ -523,8 +540,32 @@ struct Outcome {
   unsigned long long id{0};
   unsigned long long rows{0};
   unsigned long long live_rows{0};
+  unsigned long long marked{0};  // archived rows marked (undoable delete)
   bool update{false};
+  std::string undo;      // "table", "skipped (session)", "none"
+  unsigned undo_days{0};  // the window opened, 0 if none
 };
+
+// An update's before-image (DWL#8 undo).
+std::string undo_table(unsigned long long id) {
+  return "lake.__mysql." + quote_ident("undo_" + std::to_string(id));
+}
+
+// Registry lists are \x1f separated.
+std::vector<std::string> split_names(const std::string &list) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char ch : list) {
+    if (ch == '\x1f') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur += ch;
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
 
 // The common part of the functions: checks, translation, the change (or the
 // count). true on error with *err for the client.
@@ -609,7 +650,12 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
 
   const std::string lake =
       "lake." + quote_ident(tr.db) + "." + quote_ident(tr.table);
-  const std::string rows_of = " WHERE rowid IN (" + tr.rowid_sql + ")";
+  // Rows already marked by a pending undoable delete are gone for requests
+  // too (the translation leaves that filter to us).
+  const std::string unmarked =
+      state.has_marks ? " AND \"__deleted_by\" IS NULL" : "";
+  const std::string rows_of =
+      " WHERE rowid IN (" + tr.rowid_sql + ")" + unmarked;
   const std::string archived_only =
       state.retain_history ? " AND \"__archived_at\" IS NOT NULL" : "";
   const std::string live_only =
@@ -636,30 +682,59 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
     return false;
   }
 
-  // DELETE by rowid; UPDATE from a one-row temporary table holding the new
-  // values as a load would store them (value, weight, ENUM / SET index).
-  std::string change_sql;
-  if (p.update) {
-    std::string sets;
-    for (const std::string &c : tr.copy_columns)
-      sets += (sets.empty() ? "" : ", ") + c + " = v." + c;
-    const std::string archived_only_tgt =
-        state.retain_history ? " AND tgt.\"__archived_at\" IS NOT NULL" : "";
-    change_sql = "UPDATE " + lake + " AS tgt SET " + sets +
-                 " FROM __duckdb_history_values AS v WHERE tgt.rowid IN (" +
-                 tr.rowid_sql + ")" + (rq.force ? "" : archived_only_tgt);
-  } else {
-    change_sql = "DELETE FROM " + lake + target;
-  }
-  std::string columns;
-  for (const std::string &c : tr.copy_columns)
+  // Undo (DWL#8): only on a table with "history_undo_days", only for
+  // archived rows, unless the session switched it off (recorded).
+  const bool table_undo = state.undo_days > 0 && state.retain_history;
+  const bool undo = table_undo && history_undo_enabled(thd);
+  out->undo = undo ? "table" : table_undo ? "skipped (session)" : "none";
+  const unsigned days = std::min(state.undo_days, history_undo_max_days());
+  if (table_undo && !undo)
+    DUCKDB_LOG_WARNING(
+        "history request on %s.%s by %s without undo: the session has "
+        "duckdb_history_undo = OFF (the table keeps %u day(s) of undo)",
+        tr.db.c_str(), tr.table.c_str(), requester(thd).c_str(),
+        state.undo_days);
+
+  std::string sets, columns;
+  for (const std::string &c : tr.copy_columns) {
+    sets += (sets.empty() ? "" : ", ") + c + " = v." + c;
     columns += (columns.empty() ? "" : ", ") + c;
+  }
+  std::string key_columns;
+  for (const std::string &k : split_names(state.pk_columns))
+    key_columns += (key_columns.empty() ? "" : ", ") + quote_ident(k);
+  if (undo && p.update && key_columns.empty()) {
+    *err = tr.db + "." + tr.table +
+           " has no primary key recorded in its copy: undo of an UPDATE is "
+           "not possible; load it again";
+    return true;
+  }
+  std::string change_sql;  // recorded with the request
   std::lock_guard<std::mutex> apply_guard(Lake::instance().apply_mutex());
   bool began = false;
   const bool failed = con->execute(
       [&](duckdb_connection c, std::string *e) {
         if (run_sql(c, "BEGIN TRANSACTION", e)) return true;
         began = true;
+        if (query_count(c,
+                        "SELECT coalesce(max(id), 0) + 1 FROM "
+                        "lake.__mysql.history_requests",
+                        &out->id, e))
+          return true;
+        const std::string id = std::to_string(out->id);
+        auto changed = [&](const std::string &sql,
+                           unsigned long long *n) -> bool {
+          duckdb_result res;
+          if (duckdb_query(c, sql.c_str(), &res) == DuckDBError) {
+            const char *m = duckdb_result_error(&res);
+            *e = m != nullptr ? m : "the change failed";
+            duckdb_destroy_result(&res);
+            return true;
+          }
+          *n = duckdb_rows_changed(&res);
+          duckdb_destroy_result(&res);
+          return false;
+        };
         if (rq.force &&
             query_count(c, "SELECT count(*) FROM " + lake + rows_of + live_only,
                         &out->live_rows, e))
@@ -688,34 +763,68 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
           }
           duckdb_appender_destroy(&app);
           if (append_failed) return true;
+          // Undo: the row key and the old values of the changed columns of
+          // the archived rows (live rows are never undoable).
+          if (undo &&
+              run_sql(c,
+                      "CREATE TABLE " + undo_table(out->id) + " AS SELECT " +
+                          key_columns + ", \"__archived_at\", " + columns +
+                          " FROM " + lake + rows_of + archived_only,
+                      e))
+            return true;
+          change_sql = "UPDATE " + lake + " AS tgt SET " + sets +
+                       " FROM __duckdb_history_values AS v WHERE tgt.rowid "
+                       "IN (" +
+                       tr.rowid_sql + ")" +
+                       (state.has_marks ? " AND tgt.\"__deleted_by\" IS NULL"
+                                        : "") +
+                       (rq.force || !state.retain_history
+                            ? ""
+                            : " AND tgt.\"__archived_at\" IS NOT NULL");
+          if (changed(change_sql, &out->rows)) return true;
+        } else if (undo) {
+          // Undoable delete: archived rows are marked, not deleted; live rows
+          // (force) are deleted at once.
+          unsigned long long marked = 0, live = 0;
+          change_sql = "UPDATE " + lake + " SET \"__deleted_by\" = " + id +
+                       rows_of + archived_only;
+          if (changed(change_sql, &marked)) return true;
+          if (rq.force) {
+            const std::string live_sql =
+                "DELETE FROM " + lake + rows_of + live_only;
+            if (changed(live_sql, &live)) return true;
+            change_sql += "; " + live_sql;
+          }
+          out->rows = marked + live;
+          out->marked = marked;
+        } else {
+          change_sql = "DELETE FROM " + lake + target;
+          if (changed(change_sql, &out->rows)) return true;
         }
-        duckdb_result res;
-        if (duckdb_query(c, change_sql.c_str(), &res) == DuckDBError) {
-          const char *m = duckdb_result_error(&res);
-          *e = m != nullptr ? m : "the change failed";
-          duckdb_destroy_result(&res);
-          return true;
-        }
-        out->rows = duckdb_rows_changed(&res);
-        duckdb_destroy_result(&res);
-        if (query_count(c,
-                        "SELECT coalesce(max(id), 0) + 1 FROM "
-                        "lake.__mysql.history_requests",
-                        &out->id, e))
-          return true;
-        if (run_sql(c,
-                    "INSERT INTO lake.__mysql.history_requests VALUES (" +
-                        std::to_string(out->id) + ", 'local', " +
-                        (p.update ? "'UPDATE', " : "'DELETE', ") +
-                        quote_literal(tr.db) + ", " + quote_literal(tr.table) +
-                        ", " + (rq.force ? "true" : "false") + ", " +
-                        quote_literal(rq.stmt) + ", " +
-                        quote_literal(change_sql) + ", " +
-                        std::to_string(out->rows) + ", " +
-                        std::to_string(out->live_rows) + ", 'done', " +
-                        quote_literal(requester(thd)) +
-                        ", current_timestamp::TIMESTAMP)",
-                    e))
+        const bool window = undo && (p.update || out->marked > 0);
+        // Undo on, but only live rows changed (force): nothing to undo.
+        if (undo && !window) out->undo = "none (live rows)";
+        if (run_sql(
+                c,
+                "INSERT INTO lake.__mysql.history_requests (id, mode, kind, "
+                "db, tbl, force_live, stmt, duckdb_sql, rows_changed, "
+                "live_rows_changed, state, requested_by, requested_at, undo, "
+                "undo_until) VALUES (" +
+                    id + ", 'local', " +
+                    (p.update ? "'UPDATE', " : "'DELETE', ") +
+                    quote_literal(tr.db) + ", " + quote_literal(tr.table) +
+                    ", " + (rq.force ? "true" : "false") + ", " +
+                    quote_literal(rq.stmt) + ", " + quote_literal(change_sql) +
+                    ", " + std::to_string(out->rows) + ", " +
+                    std::to_string(out->live_rows) + ", 'done', " +
+                    quote_literal(requester(thd)) +
+                    ", current_timestamp::TIMESTAMP, " +
+                    quote_literal(out->undo) + ", " +
+                    (window ? "current_timestamp::TIMESTAMP + INTERVAL " +
+                                  std::to_string(days) + " DAY"
+                            : std::string("NULL")) +
+                    ")",
+                e))
           return true;
         if (out->live_rows > 0 &&
             run_sql(c,
@@ -726,6 +835,7 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
                     e))
           return true;
         if (run_sql(c, "COMMIT", e)) return true;
+        if (window) out->undo_days = days;
         if (p.update) {
           std::string ignored;
           run_sql(c, "DROP TABLE IF EXISTS temp.main.__duckdb_history_values",
@@ -746,6 +856,7 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
     *err = lake_err;
     return true;
   }
+  if (out->marked > 0) Registry::instance().set_marks(tr.db, tr.table, true);
   if (out->live_rows > 0) {
     Registry::instance().mark_diverged(tr.db, tr.table);
     DUCKDB_LOG_WARNING(
@@ -755,11 +866,124 @@ bool run_request(THD *thd, const Request &rq, Outcome *out,
         out->id, p.update ? "updated" : "deleted", out->live_rows,
         tr.db.c_str(), tr.table.c_str());
   }
-  DUCKDB_LOG_INFO("history request %llu by %s: %llu rows %s in %s.%s",
+  DUCKDB_LOG_INFO("history request %llu by %s: %llu rows %s in %s.%s (undo: %s)",
                   out->id, requester(thd).c_str(), out->rows,
                   p.update ? "updated" : "deleted", tr.db.c_str(),
-                  tr.table.c_str());
+                  tr.table.c_str(), out->undo.c_str());
   return false;
+}
+
+// ------------------------------------------------------- end of an undo
+
+struct PendingRequest {
+  unsigned long long id{0};
+  std::string kind, db, tbl;
+};
+
+bool pending_requests(duckdb_connection c, const std::string &where,
+                      std::vector<PendingRequest> *out, std::string *err) {
+  duckdb_result res;
+  const std::string sql =
+      "SELECT id, kind, db, tbl FROM lake.__mysql.history_requests WHERE "
+      "state = 'done' AND undo_until IS NOT NULL" +
+      where + " ORDER BY id DESC";
+  if (duckdb_query(c, sql.c_str(), &res) == DuckDBError) {
+    const char *m = duckdb_result_error(&res);
+    *err = m != nullptr ? m : "cannot read the history requests";
+    duckdb_destroy_result(&res);
+    return true;
+  }
+  for (idx_t r = 0; r < duckdb_row_count(&res); r++) {
+    PendingRequest p;
+    p.id = duckdb_value_uint64(&res, 0, r);
+    char *v = duckdb_value_varchar(&res, 1, r);
+    p.kind = v != nullptr ? v : "";
+    duckdb_free(v);
+    v = duckdb_value_varchar(&res, 2, r);
+    p.db = v != nullptr ? v : "";
+    duckdb_free(v);
+    v = duckdb_value_varchar(&res, 3, r);
+    p.tbl = v != nullptr ? v : "";
+    duckdb_free(v);
+    out->push_back(std::move(p));
+  }
+  duckdb_destroy_result(&res);
+  return false;
+}
+
+bool lake_table_exists(duckdb_connection c, const std::string &db,
+                       const std::string &tbl, bool *exists,
+                       std::string *err) {
+  unsigned long long n = 0;
+  if (query_count(c,
+                  "SELECT count(*) FROM duckdb_tables() WHERE database_name = "
+                  "'lake' AND schema_name = " +
+                      quote_literal(db) + " AND table_name = " +
+                      quote_literal(tbl),
+                  &n, err))
+    return true;
+  *exists = n > 0;
+  return false;
+}
+
+// Whether the table still has rows marked by a pending undoable delete.
+bool still_marked(duckdb_connection c, const std::string &db,
+                  const std::string &tbl, bool *marked, std::string *err) {
+  unsigned long long n = 0;
+  if (query_count(c,
+                  "SELECT count(*) FROM lake.__mysql.history_requests WHERE "
+                  "state = 'done' AND undo_until IS NOT NULL AND kind = "
+                  "'DELETE' AND db = " +
+                      quote_literal(db) + " AND tbl = " + quote_literal(tbl),
+                  &n, err))
+    return true;
+  *marked = n > 0;
+  return false;
+}
+
+// Makes one request final in its own DuckDB transaction (caller holds
+// apply_mutex): its marked rows deleted or its before-image dropped.
+bool finalize_request(duckdb_connection c, const PendingRequest &rq,
+                      const std::string &state, unsigned long long *rows,
+                      std::string *err) {
+  if (run_sql(c, "BEGIN TRANSACTION", err)) return true;
+  auto fail = [&]() {
+    std::string ignored;
+    run_sql(c, "ROLLBACK", &ignored);
+    return true;
+  };
+  bool exists = false;
+  if (lake_table_exists(c, rq.db, rq.tbl, &exists, err)) return fail();
+  if (rq.kind == "DELETE" && exists) {
+    duckdb_result res;
+    const std::string sql = "DELETE FROM lake." + quote_ident(rq.db) + "." +
+                            quote_ident(rq.tbl) +
+                            " WHERE \"__deleted_by\" = " +
+                            std::to_string(rq.id);
+    if (duckdb_query(c, sql.c_str(), &res) == DuckDBError) {
+      const char *m = duckdb_result_error(&res);
+      *err = m != nullptr ? m : "cannot delete the marked rows";
+      duckdb_destroy_result(&res);
+      return fail();
+    }
+    *rows += duckdb_rows_changed(&res);
+    duckdb_destroy_result(&res);
+  }
+  if (rq.kind == "UPDATE") {
+    unsigned long long n = 0;
+    if (query_count(c, "SELECT count(*) FROM " + undo_table(rq.id), &n, err))
+      n = 0;  // already dropped
+    *rows += n;
+    if (run_sql(c, "DROP TABLE IF EXISTS " + undo_table(rq.id), err))
+      return fail();
+  }
+  if (run_sql(c,
+              "UPDATE lake.__mysql.history_requests SET state = " +
+                  quote_literal(state) +
+                  " WHERE id = " + std::to_string(rq.id),
+              err))
+    return fail();
+  return run_sql(c, "COMMIT", err) ? fail() : false;
 }
 
 // ------------------------------------------------------ loadable functions
@@ -839,6 +1063,12 @@ UdfState *run_once(const char *name, UDF_INIT *initid, UDF_ARGS *args,
     st->text = "request " + std::to_string(out.id) + ": " +
                std::to_string(out.rows) +
                (out.update ? " rows updated" : " rows deleted");
+    if (out.undo_days > 0)
+      st->text += "; undo possible for " + std::to_string(out.undo_days) +
+                  " day(s): SELECT duckdb_history_undo(" +
+                  std::to_string(out.id) + ")";
+    else if (out.undo == "skipped (session)")
+      st->text += "; undo skipped (session: duckdb_history_undo = OFF)";
     if (out.live_rows > 0)
       st->text += " (" + std::to_string(out.live_rows) +
                   " live rows: the copy is DIVERGED until it is loaded again)";
@@ -892,6 +1122,275 @@ char *update_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
                      result, length, is_null, error);
 }
 
+// duckdb_history_undo(id) / duckdb_history_undo_purge(id) (DWL#8): undo a
+// pending request on this server, or make it final now.
+bool run_undo(THD *thd, unsigned long long id, bool purge, std::string *text,
+              std::string *err) {
+  if (thd->in_active_multi_stmt_transaction()) {
+    *err = "not accepted inside a transaction";
+    return true;
+  }
+  if (!Lake::instance().is_open()) {
+    *err = "the DuckDB repository is not open (duckdb_enable)";
+    return true;
+  }
+  if (!thd->security_context()
+           ->has_global_grant(STRING_WITH_LEN(kHistoryAdminPrivilege))
+           .first) {
+    *err = std::string("the ") + kHistoryAdminPrivilege +
+           " privilege is required";
+    return true;
+  }
+  std::string lake_err;
+  std::unique_ptr<Lake::Connection> con =
+      Lake::instance().connect(thd, &lake_err);
+  if (con == nullptr) {
+    *err = lake_err;
+    return true;
+  }
+  std::lock_guard<std::mutex> apply_guard(Lake::instance().apply_mutex());
+  PendingRequest rq;
+  unsigned long long rows = 0;
+  bool marked = false;
+  std::string user_err;  // a refusal, not a DuckDB error
+  const bool failed = con->execute(
+      [&](duckdb_connection c, std::string *e) {
+        duckdb_result res;
+        const std::string sql =
+            "SELECT kind, db, tbl, state, undo_until IS NOT NULL, "
+            "coalesce(undo_until > current_timestamp::TIMESTAMP, false) FROM "
+            "lake.__mysql.history_requests WHERE id = " +
+            std::to_string(id);
+        if (duckdb_query(c, sql.c_str(), &res) == DuckDBError) {
+          const char *m = duckdb_result_error(&res);
+          *e = m != nullptr ? m : "cannot read the history requests";
+          duckdb_destroy_result(&res);
+          return true;
+        }
+        if (duckdb_row_count(&res) == 0) {
+          duckdb_destroy_result(&res);
+          user_err = "there is no history request " + std::to_string(id) +
+                     " on this server";
+          return false;
+        }
+        auto text_at = [&](idx_t col) {
+          char *v = duckdb_value_varchar(&res, col, 0);
+          std::string out = v != nullptr ? v : "";
+          duckdb_free(v);
+          return out;
+        };
+        rq.id = id;
+        rq.kind = text_at(0);
+        rq.db = text_at(1);
+        rq.tbl = text_at(2);
+        const std::string state = text_at(3);
+        const bool has_undo = duckdb_value_boolean(&res, 4, 0);
+        const bool open = duckdb_value_boolean(&res, 5, 0);
+        duckdb_destroy_result(&res);
+        const std::string name = "request " + std::to_string(id);
+        if (state != "done") {
+          user_err = name + " is " + state;
+          return false;
+        }
+        if (!has_undo) {
+          user_err = name +
+                     " has no undo (its table has no history_undo_days, the "
+                     "session had duckdb_history_undo = OFF, or it changed "
+                     "live rows only)";
+          return false;
+        }
+        if (purge) return finalize_request(c, rq, "final (purge)", &rows, e);
+        if (!open) {
+          user_err = "the undo window of " + name +
+                     " has ended; it becomes final at the next pass";
+          return false;
+        }
+        unsigned long long newer = 0;
+        if (query_count(c,
+                        "SELECT coalesce(max(id), 0) FROM "
+                        "lake.__mysql.history_requests WHERE state = 'done' "
+                        "AND undo_until IS NOT NULL AND db = " +
+                            quote_literal(rq.db) +
+                            " AND tbl = " + quote_literal(rq.tbl) +
+                            " AND id > " + std::to_string(id),
+                        &newer, e))
+          return true;
+        if (newer != 0) {
+          user_err = "undo request " + std::to_string(newer) +
+                     " first: requests on a table are undone newest first";
+          return false;
+        }
+        const std::string lake =
+            "lake." + quote_ident(rq.db) + "." + quote_ident(rq.tbl);
+        if (run_sql(c, "BEGIN TRANSACTION", e)) return true;
+        auto fail = [&]() {
+          std::string ignored;
+          run_sql(c, "ROLLBACK", &ignored);
+          return true;
+        };
+        std::string restore;
+        if (rq.kind == "DELETE") {
+          restore = "UPDATE " + lake +
+                    " SET \"__deleted_by\" = NULL WHERE \"__deleted_by\" = " +
+                    std::to_string(id);
+        } else {
+          // The before-image: row key, then the changed columns.
+          TableState st;
+          if (!Registry::instance().snapshot(rq.db, rq.tbl, &st)) {
+            user_err = rq.db + "." + rq.tbl + " has no DuckDB copy any more";
+            return fail() && false;
+          }
+          std::set<std::string> keys{"__archived_at"};
+          std::string on = "tgt.\"__archived_at\" = u.\"__archived_at\"";
+          for (const std::string &k : split_names(st.pk_columns)) {
+            keys.insert(k);
+            on += " AND tgt." + quote_ident(k) + " = u." + quote_ident(k);
+          }
+          duckdb_result cols;
+          const std::string cq =
+              "SELECT column_name FROM duckdb_columns() WHERE database_name = "
+              "'lake' AND schema_name = '__mysql' AND table_name = " +
+              quote_literal("undo_" + std::to_string(id)) +
+              " ORDER BY column_index";
+          if (duckdb_query(c, cq.c_str(), &cols) == DuckDBError) {
+            const char *m = duckdb_result_error(&cols);
+            *e = m != nullptr ? m : "cannot read the before-image";
+            duckdb_destroy_result(&cols);
+            return fail();
+          }
+          std::string sets;
+          for (idx_t r = 0; r < duckdb_row_count(&cols); r++) {
+            char *v = duckdb_value_varchar(&cols, 0, r);
+            const std::string col = v != nullptr ? v : "";
+            duckdb_free(v);
+            if (keys.count(col) > 0) continue;
+            sets += (sets.empty() ? "" : ", ") + quote_ident(col) + " = u." +
+                    quote_ident(col);
+          }
+          duckdb_destroy_result(&cols);
+          if (sets.empty()) {
+            *e = "the before-image of " + name + " is missing";
+            return fail();
+          }
+          restore = "UPDATE " + lake + " AS tgt SET " + sets + " FROM " +
+                    undo_table(id) + " AS u WHERE " + on;
+        }
+        duckdb_result changed;
+        if (duckdb_query(c, restore.c_str(), &changed) == DuckDBError) {
+          const char *m = duckdb_result_error(&changed);
+          *e = m != nullptr ? m : "the undo failed";
+          duckdb_destroy_result(&changed);
+          return fail();
+        }
+        rows = duckdb_rows_changed(&changed);
+        duckdb_destroy_result(&changed);
+        if ((rq.kind == "UPDATE" &&
+             run_sql(c, "DROP TABLE " + undo_table(id), e)) ||
+            run_sql(c,
+                    "UPDATE lake.__mysql.history_requests SET state = "
+                    "'undone' WHERE id = " +
+                        std::to_string(id),
+                    e) ||
+            run_sql(c, "COMMIT", e))
+          return fail();
+        return false;
+      },
+      &lake_err);
+  if (failed) {
+    *err = lake_err;
+    return true;
+  }
+  if (!user_err.empty()) {
+    *err = user_err;
+    return true;
+  }
+  std::string ignored;
+  con->execute(
+      [&](duckdb_connection c, std::string *e) {
+        return still_marked(c, rq.db, rq.tbl, &marked, e);
+      },
+      &ignored);
+  Registry::instance().set_marks(rq.db, rq.tbl, marked);
+  if (purge) {
+    g_rows_final += rows;
+    *text = "request " + std::to_string(id) + " is final: " +
+            std::to_string(rows) +
+            (rq.kind == "DELETE" ? " marked rows deleted"
+                                 : " before-image rows dropped");
+  } else {
+    *text = "request " + std::to_string(id) + " undone: " +
+            std::to_string(rows) + " rows restored";
+  }
+  DUCKDB_LOG_INFO("history %s by %s", text->c_str(), requester(thd).c_str());
+  return false;
+}
+
+bool undo_init_common(const char *name, UDF_INIT *initid, UDF_ARGS *args,
+                      char *message) {
+  if (args->arg_count != 1 || args->args[0] == nullptr) {
+    snprintf(message, MYSQL_ERRMSG_SIZE,
+             "%s(request id): one constant argument", name);
+    return true;
+  }
+  args->arg_type[0] = INT_RESULT;
+  initid->maybe_null = false;
+  initid->const_item = false;
+  initid->max_length = 255;
+  try {
+    initid->ptr = reinterpret_cast<char *>(new UdfState);
+  } catch (...) {
+    snprintf(message, MYSQL_ERRMSG_SIZE, "%s: out of memory", name);
+    return true;
+  }
+  return false;
+}
+
+char *undo_main_common(const char *name, bool purge, UDF_INIT *initid,
+                       UDF_ARGS *args, char *result, unsigned long *length,
+                       unsigned char *is_null, unsigned char *error) {
+  auto *st = reinterpret_cast<UdfState *>(initid->ptr);
+  if (!st->done) {
+    st->done = true;
+    THD *thd = current_thd;
+    std::string err;
+    bool failed = true;
+    try {
+      failed = run_undo(thd,
+                        static_cast<unsigned long long>(
+                            *reinterpret_cast<long long *>(args->args[0])),
+                        purge, &st->text, &err);
+    } catch (const std::exception &e) {
+      err = std::string("internal error: ") + e.what();
+    } catch (...) {
+      err = "internal error";
+    }
+    if (failed) {
+      st->failed = true;
+      if (!thd->is_error()) my_error(ER_UDF_ERROR, MYF(0), name, err.c_str());
+    }
+  }
+  return text_result(st, result, length, is_null, error);
+}
+
+bool undo_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
+  return undo_init_common("duckdb_history_undo", initid, args, message);
+}
+char *undo_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
+                unsigned long *length, unsigned char *is_null,
+                unsigned char *error) {
+  return undo_main_common("duckdb_history_undo", false, initid, args, result,
+                          length, is_null, error);
+}
+bool purge_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
+  return undo_init_common("duckdb_history_undo_purge", initid, args, message);
+}
+char *purge_main(UDF_INIT *initid, UDF_ARGS *args, char *result,
+                 unsigned long *length, unsigned char *is_null,
+                 unsigned char *error) {
+  return undo_main_common("duckdb_history_undo_purge", true, initid, args,
+                          result, length, is_null, error);
+}
+
 bool count_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
   return check_args("duckdb_history_count", initid, args, message);
 }
@@ -922,6 +1421,10 @@ const FunctionDef kFunctions[] = {
      reinterpret_cast<Udf_func_any>(delete_main), delete_init},
     {"duckdb_history_update", STRING_RESULT,
      reinterpret_cast<Udf_func_any>(update_main), update_init},
+    {"duckdb_history_undo", STRING_RESULT,
+     reinterpret_cast<Udf_func_any>(undo_main), undo_init},
+    {"duckdb_history_undo_purge", STRING_RESULT,
+     reinterpret_cast<Udf_func_any>(purge_main), purge_init},
     {"duckdb_history_count", INT_RESULT,
      reinterpret_cast<Udf_func_any>(count_main), count_init},
 };
@@ -940,7 +1443,9 @@ enum Column {
   STATE,
   REQUESTED_BY,
   REQUESTED_AT,
-  STATEMENT
+  STATEMENT,
+  UNDO,
+  UNDO_UNTIL
 };
 
 ST_FIELD_INFO fields[] = {
@@ -957,11 +1462,13 @@ ST_FIELD_INFO fields[] = {
     {"REQUESTED_BY", 288, MYSQL_TYPE_STRING, 0, 0, nullptr, 0},
     {"REQUESTED_AT", 0, MYSQL_TYPE_DATETIME, 0, 0, nullptr, 0},
     {"STATEMENT", 65535, MYSQL_TYPE_STRING, 0, 0, nullptr, 0},
+    {"UNDO_MODE", 32, MYSQL_TYPE_STRING, 0, MY_I_S_MAYBE_NULL, nullptr, 0},
+    {"UNDO_UNTIL", 0, MYSQL_TYPE_DATETIME, 0, MY_I_S_MAYBE_NULL, nullptr, 0},
     {nullptr, 0, MYSQL_TYPE_NULL, 0, 0, nullptr, 0}};
 
 struct RequestRow {
   unsigned long long id{0}, rows{0}, live_rows{0};
-  std::string mode, kind, db, tbl, state, by, at, stmt;
+  std::string mode, kind, db, tbl, state, by, at, stmt, undo, until;
   bool force{false};
 };
 
@@ -980,8 +1487,10 @@ int fill(THD *thd, Table_ref *tables, Item *) {
                                "SELECT id, mode, kind, db, tbl, force_live, "
                                "rows_changed, live_rows_changed, state, "
                                "requested_by, strftime(requested_at, "
-                               "'%Y-%m-%d %H:%M:%S'), stmt FROM "
-                               "lake.__mysql.history_requests ORDER BY id",
+                               "'%Y-%m-%d %H:%M:%S'), stmt, undo, "
+                               "strftime(undo_until, '%Y-%m-%d %H:%M:%S') "
+                               "FROM lake.__mysql.history_requests ORDER BY "
+                               "id",
                                &res) == DuckDBError) {
                 const char *m = duckdb_result_error(&res);
                 *e = m != nullptr ? m : "query failed";
@@ -1008,6 +1517,8 @@ int fill(THD *thd, Table_ref *tables, Item *) {
                 row.by = text(9, r);
                 row.at = text(10, r);
                 row.stmt = text(11, r);
+                row.undo = text(12, r);
+                row.until = text(13, r);
                 rows.push_back(std::move(row));
               }
               duckdb_destroy_result(&res);
@@ -1037,6 +1548,13 @@ int fill(THD *thd, Table_ref *tables, Item *) {
       store(REQUESTED_BY, r.by);
       store(REQUESTED_AT, r.at);
       store(STATEMENT, r.stmt);
+      for (auto [c, v] : {std::pair<Column, const std::string *>{UNDO, &r.undo},
+                          {UNDO_UNTIL, &r.until}}) {
+        if (v->empty())
+          table->field[c]->set_null();
+        else
+          store(c, *v);
+      }
       if (schema_table_store_record(thd, table)) return 1;
     }
     return 0;
@@ -1221,6 +1739,111 @@ bool history_translate_capture(THD *, LEX *lex, const std::string &sql,
 }
 
 unsigned long long history_requests_done() { return g_requests.load(); }
+unsigned long long history_undo_rows_final() { return g_rows_final.load(); }
+
+namespace {
+// Makes every pending request matching `where` final, one transaction each
+// (under apply_mutex), and refreshes the tables' marks.
+bool finalize_where(const std::string &where, const std::string &state,
+                    std::string *err) {
+  if (!Lake::instance().is_open()) return false;
+  std::unique_ptr<Lake::Connection> con = Lake::instance().connect(nullptr, err);
+  if (con == nullptr) return true;
+  std::vector<PendingRequest> pending;
+  if (con->execute(
+          [&](duckdb_connection c, std::string *e) {
+            return pending_requests(c, where, &pending, e);
+          },
+          err))
+    return true;
+  if (pending.empty()) return false;
+  std::lock_guard<std::mutex> apply_guard(Lake::instance().apply_mutex());
+  unsigned long long rows = 0;
+  std::set<std::pair<std::string, std::string>> tables;
+  for (const PendingRequest &rq : pending) {
+    if (con->execute(
+            [&](duckdb_connection c, std::string *e) {
+              return finalize_request(c, rq, state, &rows, e);
+            },
+            err))
+      return true;
+    tables.insert({rq.db, rq.tbl});
+  }
+  g_rows_final += rows;
+  for (const auto &[db, tbl] : tables) {
+    bool marked = false;
+    std::string ignored;
+    con->execute(
+        [&](duckdb_connection c, std::string *e) {
+          return still_marked(c, db, tbl, &marked, e);
+        },
+        &ignored);
+    Registry::instance().set_marks(db, tbl, marked);
+  }
+  DUCKDB_LOG_INFO("%zu history request(s) made final (%s): %llu rows",
+                  pending.size(), state.c_str(), rows);
+  return false;
+}
+}  // namespace
+
+bool history_finalize_table(const std::string &db, const std::string &table,
+                            const char *why, std::string *err) {
+  const std::string where = " AND db = " + quote_literal(db) +
+                            " AND tbl = " + quote_literal(table);
+  std::string state = std::string("final (") + why + ")";
+  return finalize_where(where, state, err);
+}
+
+bool history_expire_due_now() {
+  const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+  const long long last = g_last_expiry.load();
+  // MTR: every idle pass ends the windows (with the debug point below).
+  DBUG_EXECUTE_IF("duckdb_history_undo_expire_now", return true;);
+  return last == 0 || now - last >= 3600;
+}
+
+void history_expire_due() {
+  g_last_expiry = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  std::string err;
+  std::string ended = " AND undo_until <= current_timestamp::TIMESTAMP";
+  // MTR: as if every window had ended.
+  DBUG_EXECUTE_IF("duckdb_history_undo_expire_now", ended.clear(););
+  if (finalize_where(ended, "final", &err))
+    DUCKDB_LOG_WARNING("ending the undo windows of history requests failed: "
+                       "%s (tried again in an hour)",
+                       err.c_str());
+}
+
+bool history_load_marks(duckdb_connection con, std::string *err) {
+  duckdb_result res;
+  if (duckdb_query(con,
+                   "SELECT DISTINCT db, tbl FROM lake.__mysql.history_requests "
+                   "WHERE state = 'done' AND undo_until IS NOT NULL AND kind = "
+                   "'DELETE'",
+                   &res) == DuckDBError) {
+    const char *m = duckdb_result_error(&res);
+    *err = m != nullptr ? m : "cannot read the history requests";
+    duckdb_destroy_result(&res);
+    return true;
+  }
+  for (idx_t r = 0; r < duckdb_row_count(&res); r++) {
+    char *db = duckdb_value_varchar(&res, 0, r);
+    char *tbl = duckdb_value_varchar(&res, 1, r);
+    Registry::instance().set_marks(db != nullptr ? db : "",
+                                   tbl != nullptr ? tbl : "", true);
+    duckdb_free(db);
+    duckdb_free(tbl);
+  }
+  duckdb_destroy_result(&res);
+  // An expiry pass soon after the lake opens (windows that ended while the
+  // plugin was off).
+  g_last_expiry = 0;
+  return false;
+}
 unsigned long long history_request_rows() { return g_rows.load(); }
 unsigned long long history_request_failures() { return g_failures.load(); }
 

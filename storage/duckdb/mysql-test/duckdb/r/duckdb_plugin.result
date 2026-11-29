@@ -32,6 +32,8 @@ duckdb_executor_stack_size
 duckdb_executor_threads
 duckdb_history_check_only
 duckdb_history_scope
+duckdb_history_undo
+duckdb_history_undo_max_retention_days
 duckdb_lake_relocate
 duckdb_max_concurrent_queries
 duckdb_memory_limit

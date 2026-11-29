@@ -79,6 +79,7 @@ default 15-minute limit: add `--testcase-timeout=45`.
 | `query_slots` | `duckdb_max_concurrent_queries = 1`: a query held in its slot (debug sync), a second waits (processlist state) and KILL QUERY ends it with `use_secondary_engine = ON` (no InnoDB answer), a third runs when the slot frees; counters and stage (2026-11-27) |
 | `history_request_local` | DWL-08 phase 1: `duckdb_history_count` / `duckdb_history_delete` in local mode with a `_ci` WHERE (same rows as InnoDB), nothing in the binary log, every refusal, the caller's privileges in the WHERE, force on live rows (DIVERGED, reload), the request log and counters (2026-11-28) |
 | `history_request_update` | DWL-08 phase 2: `duckdb_history_update` on archived rows compared with InnoDB storing the same values (`_ci` text and weight, ENUM and index, CHAR, DECIMAL, DATE, negative TIME, TIMESTAMP across time zones, NULL, generated column), the refusals, force on a live row (2026-11-29) |
+| `history_request_undo` | DWL-08 phase 3: undo per table (`history_undo_days`, global maximum, explicit load refused / DDL capped), marked rows hidden, undo newest first, the session bypass recorded, live rows never undoable, purge, end of the window (debug point), DDL makes requests final, an undo-only attribute change without refresh (2026-11-29) |
 
 Not in MTR (manual-test-plan.md): restarts with special options and long
 runs: startup failures (11), binlog gaps (15), replica with a source (18), the applier

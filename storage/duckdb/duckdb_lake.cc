@@ -423,6 +423,7 @@ bool Lake::open_duckdb(const std::string &lake, const std::string &tmp,
       run(Registry::create_table_sql(), &msg) ||
       run_all(Registry::migration_sql(), &msg) ||
       run(history_requests_create_sql(), &msg) ||
+      run_all(history_requests_migration_sql(), &msg) ||
       run(applied_position_create_sql(), &msg) ||
       // From now on DuckDB can read and write files only inside the lake
       // directory and cannot reach the network. The lake directory holds
@@ -436,7 +437,8 @@ bool Lake::open_duckdb(const std::string &lake, const std::string &tmp,
               "]",
           &msg) ||
       run("SET enable_external_access = false", &msg) ||
-      Registry::instance().reload(m_admin, &msg)) {
+      Registry::instance().reload(m_admin, &msg) ||
+      history_load_marks(m_admin, &msg)) {
     *err = "cannot prepare the DuckDB repository: " + msg;
     close_duckdb();
     return true;

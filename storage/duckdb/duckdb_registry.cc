@@ -58,6 +58,9 @@ const char *const *Registry::migration_sql() {
       // DWL#5 had a configurable purge tag for one day (2026-11-12); the
       // tag is fixed now and its history table is not used.
       "DROP TABLE IF EXISTS lake.__mysql.purge_tags",
+      // DWL#8 undo (2026-11-29): the table's "history_undo_days".
+      "ALTER TABLE lake.__mysql.tables ADD COLUMN IF NOT EXISTS "
+      "undo_days UINTEGER",
       nullptr};
   return statements;
 }
@@ -67,7 +70,8 @@ bool Registry::reload(duckdb_connection con, std::string *err) {
   if (duckdb_query(con,
                    "SELECT db, tbl, retain_history, state, load_gtid_set, "
                    "load_binlog_file, load_binlog_pos, pending_renames, "
-                   "pk_columns, weight_columns FROM lake.__mysql.tables",
+                   "pk_columns, weight_columns, coalesce(undo_days, 0) "
+                   "FROM lake.__mysql.tables",
                    &res) == DuckDBError) {
     const char *msg = duckdb_result_error(&res);
     *err = msg != nullptr ? msg : "cannot read lake.__mysql.tables";
@@ -90,6 +94,8 @@ bool Registry::reload(duckdb_connection con, std::string *err) {
     t.refresh_pending =
         state != nullptr && std::string(state) == "refresh_pending";
     t.diverged = state != nullptr && std::string(state) == "diverged";
+    t.undo_days = duckdb_value_uint32(&res, 10, r);
+    t.has_marks = false;  // set by the history module after the reload
     char *renames = duckdb_value_varchar(&res, 7, r);
     t.pending_renames = renames != nullptr ? renames : "";
     duckdb_free(renames);
@@ -138,7 +144,7 @@ void Registry::add(const std::string &db, const std::string &table,
                    bool retain_history, const std::string &load_gtid_set,
                    const BinlogPos &load_position,
                    const std::string &pk_columns,
-                   const std::string &weight_columns) {
+                   const std::string &weight_columns, unsigned undo_days) {
   std::lock_guard<std::mutex> guard(m_mutex);
   LoadedTable &t = m_tables[Key(db, table)];
   t.present = true;
@@ -146,6 +152,8 @@ void Registry::add(const std::string &db, const std::string &table,
   t.stale = false;
   t.refresh_pending = false;
   t.diverged = false;
+  t.undo_days = undo_days;
+  t.has_marks = false;  // a load makes pending requests final first
   t.pending_renames.clear();
   t.pk_columns = pk_columns;
   t.weight_columns = weight_columns;
@@ -162,6 +170,8 @@ bool Registry::snapshot(const std::string &db, const std::string &table,
   state->stale = t->stale;
   state->refresh_pending = t->refresh_pending;
   state->diverged = t->diverged;
+  state->undo_days = t->undo_days;
+  state->has_marks = t->has_marks;
   state->pending_renames = t->pending_renames;
   state->pk_columns = t->pk_columns;
   state->weight_columns = t->weight_columns;
@@ -182,6 +192,8 @@ std::vector<Registry::Listed> Registry::list() {
     l.state.stale = t.stale;
     l.state.refresh_pending = t.refresh_pending;
     l.state.diverged = t.diverged;
+    l.state.undo_days = t.undo_days;
+    l.state.has_marks = t.has_marks;
     l.state.pending_renames = t.pending_renames;
     l.state.pk_columns = t.pk_columns;
     l.state.weight_columns = t.weight_columns;
@@ -243,6 +255,18 @@ void Registry::mark_diverged(const std::string &db, const std::string &table) {
   if (LoadedTable *t = live(Key(db, table)); t != nullptr) t->diverged = true;
 }
 
+void Registry::set_undo_days(const std::string &db, const std::string &table,
+                             unsigned days) {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  if (LoadedTable *t = live(Key(db, table)); t != nullptr) t->undo_days = days;
+}
+
+void Registry::set_marks(const std::string &db, const std::string &table,
+                         bool marks) {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  if (LoadedTable *t = live(Key(db, table)); t != nullptr) t->has_marks = marks;
+}
+
 bool Registry::rename(const std::string &db, const std::string &table,
                       const std::string &new_db, const std::string &new_table) {
   std::lock_guard<std::mutex> guard(m_mutex);
@@ -254,6 +278,8 @@ bool Registry::rename(const std::string &db, const std::string &table,
   to.stale = from->stale;
   to.refresh_pending = from->refresh_pending;
   to.diverged = from->diverged;
+  to.undo_days = from->undo_days;
+  to.has_marks = from->has_marks;
   to.pending_renames = from->pending_renames;
   to.pk_columns = from->pk_columns;
   to.weight_columns = from->weight_columns;

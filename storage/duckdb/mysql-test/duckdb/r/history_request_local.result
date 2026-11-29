@@ -29,7 +29,7 @@ by_date
 # delete archived rows: nothing in the binary log
 SELECT duckdb_history_delete('DELETE FROM h WHERE d < ''2020-01-01'' AND c <> ''b ''', FALSE) AS result;
 result
-request 1: 2 rows deleted
+request <n>: 2 rows deleted
 binlog_unchanged
 1
 SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
@@ -117,7 +117,7 @@ SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
 # force TRUE on a live row: the copy differs from InnoDB (DIVERGED)
 SELECT duckdb_history_delete('DELETE FROM h WHERE id = 5', TRUE) AS result;
 result
-request 2: 1 rows deleted (1 live rows: the copy is DIVERGED until it is loaded again)
+request <n>: 1 rows deleted (1 live rows: the copy is DIVERGED until it is loaded again)
 SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
 STATE
 DIVERGED
@@ -153,10 +153,7 @@ id	c	d
 6	y	2023-01-01
 SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
 # the request log
-SELECT ID, MODE, KIND, TABLE_SCHEMA, TABLE_NAME, FORCE_LIVE, ROWS_CHANGED,
-LIVE_ROWS_CHANGED, STATE, REQUESTED_BY, REQUESTED_AT, STATEMENT
-FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
-ID	MODE	KIND	TABLE_SCHEMA	TABLE_NAME	FORCE_LIVE	ROWS_CHANGED	LIVE_ROWS_CHANGED	STATE	REQUESTED_BY	REQUESTED_AT	STATEMENT
+n	MODE	KIND	TABLE_SCHEMA	TABLE_NAME	FORCE_LIVE	ROWS_CHANGED	LIVE_ROWS_CHANGED	STATE	REQUESTED_BY	REQUESTED_AT	STATEMENT
 1	local	DELETE	test	h	NO	2	0	done	root@localhost	<time>	DELETE FROM h WHERE d < '2020-01-01' AND c <> 'b '
 2	local	DELETE	test	h	YES	1	1	done	root@localhost	<time>	DELETE FROM h WHERE id = 5
 requests	rows_deleted	failures

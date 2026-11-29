@@ -79,6 +79,7 @@ unsigned int srv_threads = 0;             // 0: not set
 bool srv_encryption = false;
 unsigned int srv_executor_threads = 0;  // 0: one per core
 unsigned int srv_max_concurrent_queries = 0;  // 0: max(2, cores / 4)
+unsigned int srv_history_undo_max_retention_days = 1;  // DWL#8 undo
 unsigned long long srv_executor_stack_size = 8ULL << 20;
 bool srv_apply_debug_log = false;
 unsigned long long srv_apply_batch_max_trx = 1000;
@@ -671,6 +672,22 @@ MYSQL_THDVAR_BOOL(history_check_only, PLUGIN_VAR_OPCMDARG,
                   "error that gives the result.",
                   nullptr, nullptr, false);
 
+MYSQL_SYSVAR_UINT(history_undo_max_retention_days,
+                  srv_history_undo_max_retention_days, PLUGIN_VAR_RQCMDARG,
+                  "Upper limit of the \"history_undo_days\" attribute of "
+                  "history tables (DWL#8): how many days a history request "
+                  "(duckdb_history_delete / _update) can be undone. Checked at "
+                  "SECONDARY_LOAD and when the attribute changes; a lower "
+                  "value caps the tables above it for new requests.",
+                  nullptr, nullptr, 1, 1, 3650, 0);
+MYSQL_THDVAR_BOOL(history_undo, PLUGIN_VAR_OPCMDARG,
+                  "OFF: history requests of this session keep no undo even "
+                  "on a table with \"history_undo_days\" (legal erasure: the "
+                  "data must really go). It cannot add undo to a table "
+                  "without the attribute. The bypass is recorded in "
+                  "INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS and the error "
+                  "log.",
+                  nullptr, nullptr, true);
 MYSQL_THDVAR_BOOL(unload_history_confirm, PLUGIN_VAR_OPCMDARG,
                   "With ON, SECONDARY_UNLOAD of a history table and "
                   "duckdb_discard_stale_copy delete its archived rows, which "
@@ -726,6 +743,8 @@ SYS_VAR *duckdb_system_variables[] = {MYSQL_SYSVAR(enable),
                                       MYSQL_SYSVAR(encryption),
                                       MYSQL_SYSVAR(executor_threads),
                                       MYSQL_SYSVAR(max_concurrent_queries),
+                                      MYSQL_SYSVAR(history_undo_max_retention_days),
+                                      MYSQL_SYSVAR(history_undo),
                                       MYSQL_SYSVAR(tmp_path),
                                       MYSQL_SYSVAR(executor_stack_size),
                                       MYSQL_SYSVAR(apply_debug_log),
@@ -1038,6 +1057,9 @@ SHOW_VAR duckdb_status_variables[] = {
      SHOW_SCOPE_GLOBAL},
     {"duckdb_history_request_failures",
      reinterpret_cast<char *>(&show_counter<history_request_failures>),
+     SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"duckdb_history_undo_rows_final",
+     reinterpret_cast<char *>(&show_counter<history_undo_rows_final>),
      SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"duckdb_executor_queue_waits",
      reinterpret_cast<char *>(&show_executor_queue_waits), SHOW_FUNC,
@@ -1398,6 +1420,12 @@ bool offload_wait_applied(THD *thd) {
 bool history_scope_full(THD *thd) {
   return thd != nullptr && THDVAR(thd, history_scope) == 1;
 }
+
+unsigned history_undo_max_days() {
+  return srv_history_undo_max_retention_days;
+}
+
+bool history_undo_enabled(THD *thd) { return THDVAR(thd, history_undo); }
 
 bool unload_history_confirmed(THD *thd) {
   return thd != nullptr && THDVAR(thd, unload_history_confirm);

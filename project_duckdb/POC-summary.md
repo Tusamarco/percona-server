@@ -4,9 +4,9 @@ Copyright (c) 2026-present, Marco Tusa.
 
 Status on 2026-11-28. The proof of concept of DuckDB as a secondary engine
 for Percona Server 9.7 (branch `9.7-duckdb`) is complete except for one
-feature added to it late, history maintenance (DWL-08): its phases 1-2
-(deleting and updating archived rows, local mode) are done, undo and the
-replicated mode are next. This document says what was built, what it proves,
+feature added to it late, history maintenance (DWL-08): its phases 1-3
+(deleting and updating archived rows, local mode, undo per table) are
+done, the replicated mode is next. This document says what was built, what it proves,
 what it does not do yet, and what comes next. Details are in the README,
 the design document and the worklogs.
 
@@ -38,7 +38,7 @@ submodules under `extra/duckdb`, `cmake/duckdb.cmake`, one line in
 | History retention: purges tagged `duckdb_avoid_purge` become archive marks; `duckdb_history_scope` LIVE / FULL, `DUCKDB_HISTORY_READER` | DWL-05 | done |
 | Query offload: translation to DuckDB SQL with MySQL's exact semantics or a named refusal (InnoDB answers) | DWL-06 | done for the POC scope |
 | FULL scope guard: a FULL query never falls back to InnoDB | DWL-07 | done |
-| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | phases 1-2 done (delete, update and dry run, local mode, 2026-11-28/29); undo, replicated mode next |
+| History maintenance: `duckdb_history_delete` / `duckdb_history_update`, local or replicated, with undo | DWL-08 | phases 1-3 done (delete, update, dry run, undo per table, local mode, 2026-11-28/29); replicated mode next |
 
 Added during the POC beyond the original scope: read-your-own-writes,
 DDL on loaded and history tables, collation weight columns for every
@@ -157,9 +157,9 @@ performance review of 25-26 November. Per-query tables:
   not measured.
 - Backup only with the plugin stopped; no encryption; no systematic crash
   tests or consistency command.
-- Archived rows can be deleted and updated (local mode, constant values)
-  but not yet undone or changed on every server at once (DWL-08 phases
-  3-4).
+- Archived rows can be deleted and updated (local mode, constant values,
+  undo on tables that ask for it) but not yet changed on every server at
+  once (DWL-08 phase 4).
 - Built and tested on Percona Server 9.7 only.
 
 ## 7. What remains for the POC
@@ -170,8 +170,9 @@ loadable functions, WHERE required, translated with MySQL's semantics and
 the caller's privileges, local mode, force (copy `DIVERGED` until a
 reload), request log in `INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`.
 Phase 2 is done (2026-11-29): `duckdb_history_update` with constant
-values, stored exactly as a load stores them. Next: undo with expiry by
-each server's applier and `duckdb_history_undo_retention_days` (phase 3),
+values, stored exactly as a load stores them. Phase 3 is done
+(2026-11-29): undo, opt-in per table with `"history_undo_days"`, at most 1
+day by default, row marks instead of copies, never for live rows. Next:
 the replicated mode through the binary log (phase 4).
 
 ## 8. From POC to beta and general availability

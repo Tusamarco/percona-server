@@ -631,6 +631,11 @@ SELECT ID, KIND, ROWS_CHANGED, REQUESTED_BY, STATEMENT
   subqueries are refused; inside an open transaction the call is refused.
 - UPDATE takes constant values and converts them as MySQL would; a value
   that does not fit the column exactly is refused.
+- Undo is off unless the table asks for it. With
+  `SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true,
+  "history_undo_days": 1}'` (no reload of the copy), a request can be undone
+  for one day: `SELECT duckdb_history_undo(<id>)`; after that, or with
+  `duckdb_history_undo_purge(<id>)`, it is final.
 
 ---
 

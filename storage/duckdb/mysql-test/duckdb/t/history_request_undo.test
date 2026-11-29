@@ -1,0 +1,191 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#8 phase 3 (2026-11-29): undo of history requests, opt-in per table
+# ("history_undo_days"), capped by duckdb_history_undo_max_retention_days.
+# Deletes mark rows (hidden from queries), updates keep the changed columns;
+# undo newest first; purge; end of the window by the applier; the session
+# bypass is recorded; live rows are never undoable; a DDL makes pending
+# requests final; an undo-only attribute change does not refresh the copy.
+--source include/have_debug.inc
+--source ../include/have_duckdb.inc
+call mtr.add_suppression("Plugin duckdb reported: 'history request .* live rows");
+call mtr.add_suppression("Plugin duckdb reported: 'history request on .* without undo");
+call mtr.add_suppression("Plugin duckdb reported: '.*history_undo_days .* is above");
+GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
+--connect (con_h, localhost, root,,test)
+--let $base= `SELECT COALESCE(MAX(ID), 0) FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
+
+--echo # above the global maximum (1 day): an explicit load is refused
+CREATE TABLE big (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 5}';
+--error ER_SECONDARY_ENGINE_PLUGIN
+ALTER TABLE big SECONDARY_LOAD;
+DROP TABLE big;
+--echo # undo needs retain_history
+CREATE TABLE plainu (id INT PRIMARY KEY) SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"history_undo_days": 1}';
+--error ER_SECONDARY_ENGINE_PLUGIN
+ALTER TABLE plainu SECONDARY_LOAD;
+DROP TABLE plainu;
+
+CREATE TABLE hu (id INT PRIMARY KEY, flag INT, note VARCHAR(10) COLLATE utf8mb4_0900_ai_ci)
+  SECONDARY_ENGINE = duckdb
+  SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 1}';
+INSERT INTO hu VALUES (1, 0, 'a'), (2, 0, 'b'), (3, 0, 'c'), (4, 0, 'd'), (5, 0, 'e'), (6, 0, 'f');
+ALTER TABLE hu SECONDARY_LOAD;
+SELECT TABLE_NAME, RETAIN_HISTORY, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+SET gtid_next = 'AUTOMATIC:duckdb_avoid_purge';
+DELETE FROM hu WHERE id <= 4;
+SET gtid_next = 'AUTOMATIC';
+--source ../include/wait_applier.inc
+--let $final0= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_history_undo_rows_final', Value, 1)
+
+--echo # delete with undo: rows marked, hidden from every query
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id <= 2', FALSE) AS result;
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hu ORDER BY id;
+SELECT COUNT(*) FROM hu WHERE note IN ('A', 'b', 'C', 'd');
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_count('DELETE FROM hu WHERE id <= 4', FALSE) AS still_there;
+--echo # update with undo: the old values kept
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_update('UPDATE hu SET flag = 9, note = ''Z'' WHERE id = 3', FALSE) AS result;
+
+--echo # newest first
+--echo SELECT duckdb_history_undo(<1>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 1)
+--enable_query_log
+--echo SELECT duckdb_history_undo(<2>) AS result;
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--eval SELECT duckdb_history_undo($base + 2) AS result
+--enable_query_log
+--echo SELECT duckdb_history_undo(<1>) AS result;
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--eval SELECT duckdb_history_undo($base + 1) AS result
+--enable_query_log
+--echo SELECT duckdb_history_undo(<1>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 1)
+--enable_query_log
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note FROM hu ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+
+--echo # the session bypass: no undo, recorded
+SET SESSION duckdb_history_undo = OFF;
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 4', FALSE) AS result;
+SET SESSION duckdb_history_undo = ON;
+--echo SELECT duckdb_history_undo(<3>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 3)
+--enable_query_log
+
+--echo # live rows are never undoable (force): deleted at once, DIVERGED
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 6', TRUE) AS result;
+--echo SELECT duckdb_history_undo(<4>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 4)
+--enable_query_log
+ALTER TABLE hu SECONDARY_LOAD;
+
+--echo # purge: final at once
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 3', FALSE) AS result;
+--echo SELECT duckdb_history_undo_purge(<5>) AS result;
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--eval SELECT duckdb_history_undo_purge($base + 5) AS result
+--enable_query_log
+--echo SELECT duckdb_history_undo(<5>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 5)
+--enable_query_log
+
+--echo # end of the window, by the applier when idle
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 1', FALSE) AS result;
+SET GLOBAL debug = '+d,duckdb_history_undo_expire_now';
+let $wait_condition= SELECT STATE = 'final' FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID = $base + 6;
+--source include/wait_condition.inc
+SET GLOBAL debug = '-d,duckdb_history_undo_expire_now';
+--echo SELECT duckdb_history_undo(<6>);
+--disable_query_log
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+--error ER_UDF_ERROR
+--eval SELECT duckdb_history_undo($base + 6)
+--enable_query_log
+
+--echo # a DDL makes pending requests final (the copy is rebuilt without marks)
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
+SELECT duckdb_history_delete('DELETE FROM hu WHERE id = 2', FALSE) AS result;
+ALTER TABLE hu ADD COLUMN extra INT;
+--source ../include/wait_applier.inc
+--disable_query_log
+--eval SELECT ID - $base AS n, STATE FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID = $base + 7
+--enable_query_log
+SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
+SELECT id, flag, note, extra FROM hu ORDER BY id;
+SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
+
+--echo # an undo-only attribute change does not refresh the copy
+--let $ref0= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_apply_ddl_refreshes', Value, 1)
+ALTER TABLE hu SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true}';
+--source ../include/wait_applier.inc
+SELECT TABLE_NAME, STATE, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+--echo # through DDL a value above the maximum is capped, not refused
+ALTER TABLE hu SECONDARY_ENGINE_ATTRIBUTE = '{"retain_history": true, "history_undo_days": 9}';
+--source ../include/wait_applier.inc
+SELECT TABLE_NAME, STATE, HISTORY_UNDO_DAYS FROM INFORMATION_SCHEMA.DUCKDB_TABLES;
+--let $ref1= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_apply_ddl_refreshes', Value, 1)
+--disable_query_log
+eval SELECT $ref1 - $ref0 AS refreshes;
+--enable_query_log
+
+--echo # the request log
+--replace_column 3 <time>
+--disable_query_log
+--eval SELECT ID - $base AS n, KIND, REQUESTED_AT, UNDO_MODE, UNDO_UNTIL IS NOT NULL AS window_kept, STATE, ROWS_CHANGED FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID > $base ORDER BY ID
+--enable_query_log
+--let $final1= query_get_value(SHOW GLOBAL STATUS LIKE 'duckdb_history_undo_rows_final', Value, 1)
+--disable_query_log
+eval SELECT $final1 - $final0 AS rows_made_final;
+--enable_query_log
+
+--disconnect con_h
+--connection default
+SET SESSION duckdb_unload_history_confirm = ON;
+ALTER TABLE hu SECONDARY_UNLOAD;
+SET SESSION duckdb_unload_history_confirm = OFF;
+DROP TABLE hu;
+REVOKE DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* FROM root@localhost;
+--source ../include/cleanup.inc

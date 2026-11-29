@@ -297,6 +297,7 @@ class Parser {
     if (!name(&table)) return;
     bool change = false;
     bool secondary = false;
+    bool attribute = false;
     TableName renamed_to;
     bool renamed = false;
     std::vector<std::pair<std::string, std::string>> column_renames;
@@ -312,7 +313,7 @@ class Parser {
         end++;
       }
       classify(end, &change, &secondary, &renamed, &renamed_to,
-               &column_renames);
+               &column_renames, &attribute);
       m_i = end;
       if (punct(',', m_i)) m_i++;
     }
@@ -324,12 +325,15 @@ class Parser {
     if (change) {
       ddl->refresh.push_back(target);
       ddl->column_renames = std::move(column_renames);
+    } else if (attribute) {
+      ddl->attribute_only.push_back(target);
     }
   }
 
   void classify(size_t end, bool *change, bool *secondary, bool *renamed,
                 TableName *renamed_to,
-                std::vector<std::pair<std::string, std::string>> *renames) {
+                std::vector<std::pair<std::string, std::string>> *renames,
+                bool *attribute) {
     const size_t i = m_i;
     if (i >= end) return;
     auto word = [&](size_t k) {
@@ -345,6 +349,10 @@ class Parser {
 
     if (w0 == "SECONDARY_LOAD" || w0 == "SECONDARY_UNLOAD") {
       *secondary = true;
+    } else if (w0 == "SECONDARY_ENGINE_ATTRIBUTE") {
+      // The rows do not change; the load decides between a rebuild
+      // (retain_history) and metadata only (history_undo_days, DWL#8).
+      *attribute = true;
     } else if (w0 == "ALGORITHM" || w0 == "LOCK" || w0 == "FORCE" ||
                w0 == "WITH" || w0 == "WITHOUT" || w0 == "SECONDARY_ENGINE" ||
                w0 == "COMMENT" || w0 == "AUTO_INCREMENT" || w0 == "ORDER" ||
@@ -412,7 +420,7 @@ class Parser {
         renames->emplace_back(from, to);
       *change = true;
     } else {
-      // MODIFY, CONVERT TO, ENGINE, SECONDARY_ENGINE_ATTRIBUTE, TRUNCATE /
+      // MODIFY, CONVERT TO, ENGINE, TRUNCATE /
       // EXCHANGE PARTITION, DISCARD / IMPORT TABLESPACE, unknown clauses.
       *change = true;
     }

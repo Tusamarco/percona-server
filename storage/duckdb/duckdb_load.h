@@ -41,6 +41,12 @@ void request_refresh(const std::string &db, const std::string &table,
 /** Drops a request the load did not consume (the load failed early). */
 void cancel_refresh(const std::string &db, const std::string &table);
 
+/** An ALTER TABLE ... SECONDARY_ENGINE_ATTRIBUTE alone (DWL#8): the next
+    SECONDARY_LOAD of the table applies a history_undo_days change without
+    rebuilding the copy (a retain_history change still rebuilds it). */
+void request_attribute_update(const std::string &db, const std::string &table);
+void cancel_attribute_update(const std::string &db, const std::string &table);
+
 /**
   RENAME TABLE of a loaded table (DWL#4 step 4d): renames the lake table (or
   copies it to another schema) and its registry row, under apply_mutex.

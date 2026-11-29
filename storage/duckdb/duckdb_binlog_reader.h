@@ -213,7 +213,8 @@ class BinlogReader {
   bool handle_ddl(const DdlStatement &ddl, const BinlogPos &at,
                   std::string *err);
   /** Refreshes one copy after DDL; deferred if the table was renamed. */
-  void refresh_copy(const TableName &t, const ColumnRenames &ddl_renames);
+  void refresh_copy(const TableName &t, const ColumnRenames &ddl_renames,
+                    bool attribute_only = false);
   /** A copy that could not follow a DDL: stale, error log, counter. */
   void ddl_failed(const TableName &t, const std::string &why);
   /** A compressed transaction: its inner events, decompressed. */

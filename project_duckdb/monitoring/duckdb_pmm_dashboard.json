@@ -2479,6 +2479,15 @@
           "expr": "sum(rate(mysql_global_status_duckdb_history_request_failures{service_name=~\"$service_name\"}[$__rate_interval]))",
           "legendFormat": "history requests refused",
           "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(mysql_global_status_duckdb_history_undo_rows_final{service_name=~\"$service_name\"}[$__rate_interval]))",
+          "legendFormat": "rows made final (end of undo)",
+          "refId": "E"
         }
       ],
       "fieldConfig": {

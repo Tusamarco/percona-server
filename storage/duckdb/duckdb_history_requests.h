@@ -33,6 +33,7 @@
 
 #include <string>
 
+#include "duckdb.h"
 #include "mysql/components/services/registry.h"
 
 class THD;
@@ -66,7 +67,34 @@ bool history_translating();
 bool history_translate_capture(THD *thd, LEX *lex, const std::string &sql,
                                const std::string &reason);
 
+/** DWL#8 undo settings (ha_duckdb.cc): the global maximum of
+    "history_undo_days", and the session switch duckdb_history_undo. */
+unsigned history_undo_max_days();
+bool history_undo_enabled(THD *thd);
+
+/**
+  Makes the pending requests on a table final (marked rows deleted,
+  before-images dropped): before a refresh after DDL, a resync / reattach
+  or an unload, so the rebuild of a copy never carries marks. `why` goes in
+  the records ("DDL", "unload"). true on error.
+*/
+bool history_finalize_table(const std::string &db, const std::string &table,
+                            const char *why, std::string *err);
+
+/** Called by the binlog applier when idle: true when an expiry pass is due
+    (about once an hour, and once soon after the lake opens); then
+    history_expire_due() ends the undo windows that passed. */
+bool history_expire_due_now();
+void history_expire_due();
+
+/** After the registry reload, when the lake opens: tables with marked rows. */
+bool history_load_marks(duckdb_connection con, std::string *err);
+
+/** The request log's later columns, for lakes created before them. */
+const char *const *history_requests_migration_sql();
+
 /** Status counters. */
+unsigned long long history_undo_rows_final();
 unsigned long long history_requests_done();
 unsigned long long history_request_rows();
 unsigned long long history_request_failures();

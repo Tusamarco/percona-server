@@ -31,6 +31,9 @@ namespace {
 
 // Lake column without a binlog column: the archive time of history tables.
 constexpr int kArchivedAtColumn = -1;
+// The request id of rows marked by an undoable history delete (DWL#8):
+// new rows from the binary log are never marked (NULL).
+constexpr int kDeletedByColumn = -2;
 // A weight column "__w_<column>" (DWL#6 step A1): kWeightBase - index of the
 // column whose value it weighs.
 constexpr int kWeightBase = -1000;
@@ -114,6 +117,10 @@ bool map_columns(duckdb_connection c, const TableInfo &info,
   for (const std::string &name : names) {
     if (name == "__archived_at") {
       map->push_back(kArchivedAtColumn);
+      continue;
+    }
+    if (name == "__deleted_by") {
+      map->push_back(kDeletedByColumn);
       continue;
     }
     const bool weight = name.rfind(kWeightPrefix, 0) == 0;
@@ -251,6 +258,10 @@ bool apply_table(duckdb_connection c, const BatchTable &bt, bool debug_log,
     auto append_row = [&](const Row &row, uint64_t archived_at) {
       for (int col : map) {
         if (failed) return;
+        if (col == kDeletedByColumn) {
+          failed = duckdb_append_null(app) == DuckDBError;
+          continue;
+        }
         if (col == kArchivedAtColumn) {
           failed = append_archive_time(app, archived_at);
         } else if (col <= kIndexBase) {

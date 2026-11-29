@@ -470,10 +470,18 @@ bool Generator::table_ref(Table_ref *tr, std::string *out) {
     // LIVE scope hides archived rows. Filtering in a subquery keeps the
     // filter on the table itself, wherever it is in the join (in WHERE it
     // would turn a LEFT JOIN into an inner join).
-    *out = state.retain_history && !m_full
-               ? "(SELECT * FROM " + lake +
-                     " WHERE \"__archived_at\" IS NULL) AS " + ti.alias
-               : lake + " AS " + ti.alias;
+    // Rows marked by an undoable history delete (DWL#8) are gone for every
+    // query while the table has any; they are archived rows, so only FULL
+    // scope could see them. (A history request translates without this
+    // filter and adds it itself.)
+    if (state.retain_history && !m_full)
+      *out = "(SELECT * FROM " + lake +
+             " WHERE \"__archived_at\" IS NULL) AS " + ti.alias;
+    else if (state.has_marks && !history_translating())
+      *out = "(SELECT * FROM " + lake +
+             " WHERE \"__deleted_by\" IS NULL) AS " + ti.alias;
+    else
+      *out = lake + " AS " + ti.alias;
   }
   m_info[table] = ti;
   m_block->tables.insert(table);

@@ -22,6 +22,7 @@
 call mtr.add_suppression("Plugin duckdb reported: 'history request .* live rows");
 GRANT DUCKDB_HISTORY_READER, DUCKDB_HISTORY_ADMIN ON *.* TO root@localhost;
 --connect (con_h, localhost, root,,test)
+--let $base= `SELECT COALESCE(MAX(ID), 0) FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`
 SET SESSION time_zone = '+02:00';
 
 CREATE TABLE h (id INT PRIMARY KEY, flag TINYINT NOT NULL DEFAULT 0,
@@ -41,10 +42,13 @@ SET gtid_next = 'AUTOMATIC';
 --source ../include/wait_applier.inc
 
 --echo # the rows the update would change (dry run with an UPDATE)
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 SELECT duckdb_history_count('UPDATE h SET flag = 1 WHERE d < ''2020-01-01'' AND id <> 3', FALSE) AS would_update;
 
 --echo # update two archived rows
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 SELECT duckdb_history_update('UPDATE h SET flag = 1, note = ''Obsolète'', status = ''gone'', c = ''ab  '', amount = 12.5, d = ''2020-02-29'', t = ''-12:34:56'', ts = ''2021-06-01 10:00:00'' WHERE d < ''2020-01-01'' AND id <> 3', FALSE) AS result;
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 SELECT duckdb_history_update('UPDATE test.h SET note = NULL, ts = NULL WHERE id = 3', FALSE) AS result;
 
 --echo # InnoDB storing the same values: the reference
@@ -70,28 +74,40 @@ SELECT id, flag, note, status FROM h ORDER BY id;
 SET SESSION use_secondary_engine = ON;
 
 --echo # refusals
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET id = 9 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET nosuch = 1 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = id WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = 1000 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = NULL WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET g = 1 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = 1, flag = 2 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET h.flag = 1 WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('UPDATE h SET flag = (SELECT 1) WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_update('DELETE FROM h WHERE id = 1', FALSE);
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 --error ER_UDF_ERROR
 SELECT duckdb_history_delete('UPDATE h SET flag = 1 WHERE id = 1', FALSE);
 SET SESSION use_secondary_engine = FORCED, duckdb_history_scope = FULL;
@@ -99,6 +115,7 @@ SELECT id, flag FROM h WHERE id <= 3 ORDER BY id;
 SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
 
 --echo # force TRUE on a live row: DIVERGED until a reload
+--replace_regex /request [0-9]+/request <n>/ /duckdb_history_undo\([0-9]+\)/duckdb_history_undo(<n>)/
 SELECT duckdb_history_update('UPDATE h SET flag = 7 WHERE id = 4', TRUE) AS result;
 SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
 ALTER TABLE h SECONDARY_LOAD;
@@ -108,8 +125,9 @@ SELECT id, flag FROM h ORDER BY id;
 SET SESSION use_secondary_engine = ON;
 
 --replace_column 3 <time>
-SELECT ID, KIND, REQUESTED_AT, ROWS_CHANGED, LIVE_ROWS_CHANGED, STATEMENT
-  FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
+--disable_query_log
+--eval SELECT ID - $base AS n, KIND, REQUESTED_AT, ROWS_CHANGED, LIVE_ROWS_CHANGED, STATEMENT FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS WHERE ID > $base ORDER BY ID
+--enable_query_log
 
 --disconnect con_h
 --connection default

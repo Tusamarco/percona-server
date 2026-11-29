@@ -46,7 +46,8 @@ enum Column {
   LOAD_BINLOG_POSITION,
   LOAD_GTID_SET,
   REFRESH_ROWS_DONE,
-  REFRESH_ROWS_TOTAL
+  REFRESH_ROWS_TOTAL,
+  HISTORY_UNDO_DAYS
 };
 
 ST_FIELD_INFO fields[] = {
@@ -69,6 +70,8 @@ ST_FIELD_INFO fields[] = {
      MY_I_S_MAYBE_NULL | MY_I_S_UNSIGNED, nullptr, 0},
     {"REFRESH_ROWS_TOTAL", 21, MYSQL_TYPE_LONGLONG, 0,
      MY_I_S_MAYBE_NULL | MY_I_S_UNSIGNED, nullptr, 0},
+    // DWL#8: days history requests on it can be undone (0: none).
+    {"HISTORY_UNDO_DAYS", 11, MYSQL_TYPE_LONG, 0, MY_I_S_UNSIGNED, nullptr, 0},
     {nullptr, 0, MYSQL_TYPE_NULL, 0, 0, nullptr, 0}};
 
 void store(TABLE *table, Column c, const std::string &s) {
@@ -134,6 +137,9 @@ int fill_rows(THD *thd, TABLE *table) {
       table->field[REFRESH_ROWS_DONE]->set_null();
       table->field[REFRESH_ROWS_TOTAL]->set_null();
     }
+    table->field[HISTORY_UNDO_DAYS]->set_notnull();
+    table->field[HISTORY_UNDO_DAYS]->store(
+        static_cast<longlong>(l.state.undo_days), true);
     if (schema_table_store_record(thd, table)) return 1;
   }
   return 0;

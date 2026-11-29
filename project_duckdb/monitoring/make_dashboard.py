@@ -409,7 +409,8 @@ panels += [
         target(f"sum({rate('duckdb_apply_archived_rows')})", "rows archived"),
         target(f"sum({rate('duckdb_apply_purge_transactions')})", "purge transactions"),
         target(f"sum({rate('duckdb_history_request_rows')})", "archived rows changed (duckdb_history_delete / _update)"),
-        target(f"sum({rate('duckdb_history_request_failures')})", "history requests refused")],
+        target(f"sum({rate('duckdb_history_request_failures')})", "history requests refused"),
+        target(f"sum({rate('duckdb_history_undo_rows_final')})", "rows made final (end of undo)")],
         0, y, unit="ops",
         desc="Deletes in transactions tagged duckdb_avoid_purge become "
              "archived rows in DuckDB; duckdb_history_delete / _update "

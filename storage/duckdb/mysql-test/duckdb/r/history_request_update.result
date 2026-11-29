@@ -22,10 +22,10 @@ would_update
 # update two archived rows
 SELECT duckdb_history_update('UPDATE h SET flag = 1, note = ''Obsolète'', status = ''gone'', c = ''ab  '', amount = 12.5, d = ''2020-02-29'', t = ''-12:34:56'', ts = ''2021-06-01 10:00:00'' WHERE d < ''2020-01-01'' AND id <> 3', FALSE) AS result;
 result
-request 3: 2 rows updated
+request <n>: 2 rows updated
 SELECT duckdb_history_update('UPDATE test.h SET note = NULL, ts = NULL WHERE id = 3', FALSE) AS result;
 result
-request 4: 1 rows updated
+request <n>: 1 rows updated
 # InnoDB storing the same values: the reference
 CREATE TABLE ref (id INT PRIMARY KEY, flag TINYINT NOT NULL DEFAULT 0,
 note VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, status ENUM('new','old','gone'),
@@ -102,7 +102,7 @@ SET SESSION use_secondary_engine = ON, duckdb_history_scope = LIVE;
 # force TRUE on a live row: DIVERGED until a reload
 SELECT duckdb_history_update('UPDATE h SET flag = 7 WHERE id = 4', TRUE) AS result;
 result
-request 5: 1 rows updated (1 live rows: the copy is DIVERGED until it is loaded again)
+request <n>: 1 rows updated (1 live rows: the copy is DIVERGED until it is loaded again)
 SELECT STATE FROM INFORMATION_SCHEMA.DUCKDB_TABLES WHERE TABLE_NAME = 'h';
 STATE
 DIVERGED
@@ -117,14 +117,10 @@ SELECT id, flag FROM h ORDER BY id;
 id	flag
 4	0
 SET SESSION use_secondary_engine = ON;
-SELECT ID, KIND, REQUESTED_AT, ROWS_CHANGED, LIVE_ROWS_CHANGED, STATEMENT
-FROM INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS ORDER BY ID;
-ID	KIND	REQUESTED_AT	ROWS_CHANGED	LIVE_ROWS_CHANGED	STATEMENT
-1	DELETE	<time>	2	0	DELETE FROM h WHERE d < '2020-01-01' AND c <> 'b '
-2	DELETE	<time>	1	1	DELETE FROM h WHERE id = 5
-3	UPDATE	<time>	2	0	UPDATE h SET flag = 1, note = 'Obsolète', status = 'gone', c = 'ab  ', amount = 12.5, d = '2020-02-29', t = '-12:34:56', ts = '2021-06-01 10:00:00' WHERE d < '2020-01-01' AND id <> 3
-4	UPDATE	<time>	1	0	UPDATE test.h SET note = NULL, ts = NULL WHERE id = 3
-5	UPDATE	<time>	1	1	UPDATE h SET flag = 7 WHERE id = 4
+n	KIND	REQUESTED_AT	ROWS_CHANGED	LIVE_ROWS_CHANGED	STATEMENT
+1	UPDATE	<time>	2	0	UPDATE h SET flag = 1, note = 'Obsolète', status = 'gone', c = 'ab  ', amount = 12.5, d = '2020-02-29', t = '-12:34:56', ts = '2021-06-01 10:00:00' WHERE d < '2020-01-01' AND id <> 3
+2	UPDATE	<time>	1	0	UPDATE test.h SET note = NULL, ts = NULL WHERE id = 3
+3	UPDATE	<time>	1	1	UPDATE h SET flag = 7 WHERE id = 4
 SET SESSION duckdb_unload_history_confirm = ON;
 ALTER TABLE h SECONDARY_UNLOAD;
 SET SESSION duckdb_unload_history_confirm = OFF;

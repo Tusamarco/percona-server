@@ -445,6 +445,7 @@ ALTER TABLE orders_h SECONDARY_ENGINE = duckdb,
 | Key | Type | Meaning |
 |---|---|---|
 | `retain_history` | boolean | Keep purged rows as archived rows (requires `sync_binlog=1`). |
+| `history_undo_days` | integer ≥ 1 | Days `duckdb_history_delete` / `duckdb_history_update` on this table can be undone (section 8). Requires `retain_history`; at most `duckdb_history_undo_max_retention_days` (default 1): above it an explicit `SECONDARY_LOAD` is refused, through DDL it is capped. Absent: no undo. Changing only this attribute does not reload the copy. |
 | `adopt_history_from` | string `"db.table"` or `"table"` | At the next SECONDARY_LOAD, take over the stale history copy of another table (section 5). Requires `retain_history`. |
 
 Any other key is an error at load time.
@@ -1029,8 +1030,41 @@ SELECT duckdb_history_update('UPDATE shop.orders_h SET obsolete = 1, note = ''mi
   (id, mode, table, force, rows and live rows changed, who, when, the
   statement); counters `duckdb_history_requests`,
   `duckdb_history_request_rows`, `duckdb_history_request_failures`.
-- Not yet (DWL-08 phases 3-4): undo (`duckdb_history_undo`), the
-  replicated mode.
+- **Undo, only on tables that ask for it** (since 2026-11-29). A table
+  with `"history_undo_days": N` (section 3) keeps N days (at most
+  `duckdb_history_undo_max_retention_days`, default 1) to undo its history
+  requests on the server where they ran:
+
+  ```sql
+  ALTER TABLE shop.orders_h SECONDARY_ENGINE_ATTRIBUTE =
+    '{"retain_history": true, "history_undo_days": 1}';   -- no reload of the copy
+  SELECT duckdb_history_delete('DELETE FROM shop.orders_h WHERE created_at < ''2020-01-01''', FALSE);
+  -- -> request 9: 1520 rows deleted; undo possible for 1 day(s): SELECT duckdb_history_undo(9)
+  SELECT duckdb_history_undo(9);          -- the rows are back
+  SELECT duckdb_history_undo_purge(9);    -- or: final now, the rows are gone
+  ```
+
+  - A delete with undo marks the archived rows instead of deleting them
+    (hidden column `__deleted_by`); every query hides marked rows. An
+    update keeps the changed columns' old values. Nothing is copied.
+  - Live rows changed with `force` are never undoable (InnoDB has them: a
+    reload restores them).
+  - Requests on a table are undone newest first.
+  - When the window ends the binlog applier makes the request final (the
+    marked rows deleted, the old values dropped), when it is idle, about
+    once an hour; `duckdb_history_undo_purge` does it at once.
+  - `SET SESSION duckdb_history_undo = OFF` keeps no undo for this
+    session's requests even on such a table (legal erasure: the data must
+    really go); the result, the record (`UNDO_MODE = skipped (session)`)
+    and the error log say so.
+  - A DDL that reloads the copy, a resync / reattach and an unload make
+    the pending requests final first (`final (DDL)`).
+  - Cost: during a window FULL queries of that table hide the marked rows:
+    measured +3% to +14% when the deleted rows sit together (a delete by
+    date or key range), up to about +30% when they are scattered over the
+    whole table; nothing outside the window, nothing on LIVE queries,
+    nothing on tables without the attribute (DWL-08, Performance).
+- Not yet (DWL-08 phase 4): the replicated mode.
 
 ---
 
@@ -1138,6 +1172,7 @@ One row per copy in the lake (the plugin's registry,
 | `WEIGHT_COLUMNS` | columns with a hidden weight column (non-binary collations, section 6); NULL if none or loaded before weights |
 | `LOAD_BINLOG_FILE`, `LOAD_BINLOG_POSITION`, `LOAD_GTID_SET` | binary log position and GTID set at load time: the applier skips what the load already contains |
 | `REFRESH_ROWS_DONE`, `REFRESH_ROWS_TOTAL` | while `REFRESHING`: rows copied so far and InnoDB's estimate of the total; NULL otherwise |
+| `HISTORY_UNDO_DAYS` | the table's `history_undo_days` (0: no undo; capped at the global maximum) |
 
 ### History requests (`INFORMATION_SCHEMA.DUCKDB_HISTORY_REQUESTS`)
 
@@ -1151,7 +1186,10 @@ One row per `duckdb_history_delete` / `duckdb_history_update` applied on
 this server (section 8), from `lake.__mysql.history_requests`: `MODE`
 (`local`), `KIND` (`DELETE`, `UPDATE`), the table, `FORCE_LIVE`, `ROWS_CHANGED` and
 `LIVE_ROWS_CHANGED` (live rows changed with force: the copy became
-`DIVERGED`), `STATE` (`done`), `REQUESTED_BY` (user@host), `REQUESTED_AT`,
+`DIVERGED`), `STATE` (`done`, `undone`, `final`, `final (purge)`,
+`final (DDL)`, ...), `UNDO_MODE` (`table`, `skipped (session)`, `none`,
+`none (live rows)`), `UNDO_UNTIL` (end of the undo window; NULL without
+undo), `REQUESTED_BY` (user@host), `REQUESTED_AT`,
 `STATEMENT` (as written). Needs the PROCESS privilege, like
 `DUCKDB_TABLES`.
 
@@ -1340,6 +1378,8 @@ Test helpers (progress you can watch, clean stop): `duckdb_test_helpers.sql`.
 | `duckdb_ddl_wait_refresh_timeout` | session, global, `SET_VAR` | yes | 0 | 0 - 31536000 | Longest wait of `duckdb_ddl_wait_refresh`, in seconds; 0 = until the refresh is done. |
 | `duckdb_offload_float_aggregates` | session, global, `SET_VAR` | yes | APPROXIMATE | APPROXIMATE, REFUSE | SUM and AVG of FLOAT / DOUBLE: DuckDB adds in parallel in no fixed order, so the last digits can differ from InnoDB and between runs. APPROXIMATE runs them in DuckDB; REFUSE runs such queries on InnoDB (under FULL scope they fail). |
 | `duckdb_history_check_only` | session | yes | OFF | ON, OFF | SECONDARY_LOAD of a history table only checks that it can take over a history copy (adopt, reattach, resync) and always ends with an error giving the result. |
+| `duckdb_history_undo_max_retention_days` | global | yes | 1 | 1 - 3650 | Upper limit of the `history_undo_days` attribute (section 3, 8): an explicit SECONDARY_LOAD above it is refused, through DDL the value is capped. |
+| `duckdb_history_undo` | session | yes | ON | ON, OFF | OFF: this session's history requests keep no undo even on a table with `history_undo_days` (legal erasure); recorded in `DUCKDB_HISTORY_REQUESTS` and the error log. It cannot add undo to a table without the attribute. |
 | `duckdb_unload_history_confirm` | session | yes | OFF | ON, OFF | Allows SECONDARY_UNLOAD of a history table and `duckdb_discard_stale_copy` of a history copy (archived rows are deleted). |
 
 Privileges registered by the plugin: `DUCKDB_HISTORY_READER` (needed for
@@ -1349,8 +1389,9 @@ section 8).
 
 Functions registered by the plugin (available while it is loaded, in every
 database): `duckdb_history_delete(statement, force)`,
-`duckdb_history_update(statement, force)` and
-`duckdb_history_count(statement, force)` (section 8).
+`duckdb_history_update(statement, force)`,
+`duckdb_history_count(statement, force)`, `duckdb_history_undo(id)` and
+`duckdb_history_undo_purge(id)` (section 8).
 
 Server variables the plugin depends on: `log_bin`, `binlog_format=ROW`,
 `binlog_row_image=FULL`, `binlog_row_metadata=FULL`, `gtid_mode=ON`,
@@ -1380,6 +1421,7 @@ stops the applier at the first change it cannot decode.
 |---|---|
 | `duckdb_enabled` | The lake is open. |
 | `duckdb_lake_path` | Lake directory in use. |
+| `duckdb_history_undo_rows_final` | Rows made final at the end of an undo window or by `duckdb_history_undo_purge` (marked rows deleted, old values dropped), since 2026-11-29. |
 | `duckdb_history_requests` / `duckdb_history_request_rows` / `duckdb_history_request_failures` | History requests done on this server (`duckdb_history_delete`, `duckdb_history_update`), the rows they changed, the requests refused or failed (since 2026-11-28, DWL-08). |
 | `duckdb_queries_running` | Offloaded queries holding a query slot now (computing in DuckDB or sending rows), since 2026-11-27. |
 | `duckdb_query_slot_waits` / `duckdb_query_slot_wait_us` | Queries that waited for a slot (`duckdb_max_concurrent_queries`) and their total wait in microseconds (since 2026-11-27). |
@@ -1443,8 +1485,9 @@ such a CHAR value then misses them).
   partition first (`DELETE ... PARTITION (p)` in a tagged transaction), then
   drop it (TUTORIAL.md section 8).
 - Archived rows can be deleted and updated (`duckdb_history_delete`,
-  `duckdb_history_update` with constant values, local mode) but not yet
-  undone or changed on every server at once (DWL-08 phases 3-4).
+  `duckdb_history_update` with constant values, local mode), with undo on
+  tables that have `history_undo_days`; not yet changed on every server at
+  once (DWL-08 phase 4).
 - The lake file does not shrink by itself: DuckDB reuses the space of
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all

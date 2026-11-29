@@ -48,8 +48,14 @@ struct DdlStatement {
   std::vector<std::pair<TableName, TableName>> renames;
   /** Column renames of the refreshed table (old name, new name). */
   ColumnRenames column_renames;
+  /** Tables whose only change is SECONDARY_ENGINE_ATTRIBUTE (DWL#8): the
+      load decides whether a rebuild is needed (retain_history) or only
+      metadata (history_undo_days). */
+  std::vector<TableName> attribute_only;
 
-  bool empty() const { return refresh.empty() && renames.empty(); }
+  bool empty() const {
+    return refresh.empty() && renames.empty() && attribute_only.empty();
+  }
 };
 
 /**

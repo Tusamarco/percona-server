@@ -39,6 +39,7 @@
 #include "sql/current_thd.h"
 #include "sql/sql_thd_internal_api.h"  // create_internal_thd
 #include "storage/duckdb/duckdb_ddl.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 #include "storage/duckdb/duckdb_json.h"  // set_json_thd
 #include "storage/duckdb/duckdb_load.h"  // refresh and rename after DDL
 #include "storage/duckdb/duckdb_log.h"
@@ -657,6 +658,14 @@ void BinlogReader::loop() {
         lk.lock();
         continue;
       }
+      // DWL#8: undo windows that ended become final, only while idle and
+      // about once an hour (outside m_mutex: it writes DuckDB).
+      if (history_expire_due_now()) {
+        lk.unlock();
+        history_expire_due();
+        lk.lock();
+        continue;
+      }
       m_cv.wait_for(lk, std::chrono::seconds(5));
       continue;
     }
@@ -1153,6 +1162,7 @@ bool BinlogReader::handle_ddl(const DdlStatement &ddl, const BinlogPos &at,
   bool any = false;
   for (const auto &[from, to] : ddl.renames) any = any || concerned(from);
   for (const TableName &t : ddl.refresh) any = any || to_refresh(t);
+  for (const TableName &t : ddl.attribute_only) any = any || to_refresh(t);
   if (!any) return false;
   if (commit_pending(err)) return true;
 
@@ -1182,6 +1192,11 @@ bool BinlogReader::handle_ddl(const DdlStatement &ddl, const BinlogPos &at,
     // position: it is refreshed too.
     if (to_refresh(t)) refresh_copy(t, ddl.column_renames);
   }
+  // SECONDARY_ENGINE_ATTRIBUTE alone (DWL#8): the load applies a
+  // history_undo_days change as metadata, a retain_history change as a
+  // refresh.
+  for (const TableName &t : ddl.attribute_only)
+    if (to_refresh(t)) refresh_copy(t, ColumnRenames(), true);
   std::lock_guard<std::mutex> lk(m_mutex);
   m_state = "reading";
   return false;
@@ -1193,7 +1208,8 @@ bool BinlogReader::handle_ddl(const DdlStatement &ddl, const BinlogPos &at,
 // not exist (ER_NO_SUCH_TABLE), and the refresh waits for that RENAME, which
 // is later in the binary log (a DROP has already unloaded the copy).
 void BinlogReader::refresh_copy(const TableName &t,
-                                const ColumnRenames &ddl_renames) {
+                                const ColumnRenames &ddl_renames,
+                                bool attribute_only) {
   TableState state;
   if (!Registry::instance().snapshot(t.db, t.table, &state)) return;
   // A refresh still waiting adds this statement's renames to its own.
@@ -1210,7 +1226,10 @@ void BinlogReader::refresh_copy(const TableName &t,
                   "statements (not attached to the session service)");
     return;
   }
-  request_refresh(t.db, t.table, renames);
+  if (attribute_only)
+    request_attribute_update(t.db, t.table);
+  else
+    request_refresh(t.db, t.table, renames);
   std::string e;
   unsigned sql_errno = 0;
   const bool failed = run_internal_statements(
@@ -1218,11 +1237,15 @@ void BinlogReader::refresh_copy(const TableName &t,
        " SECONDARY_LOAD"},
       &e, &sql_errno);
   cancel_refresh(t.db, t.table);  // if the load did not consume it
+  cancel_attribute_update(t.db, t.table);
   if (!failed) {
-    DUCKDB_LOG_INFO("binlog applier: DuckDB copy of %s.%s refreshed after DDL",
-                    t.db.c_str(), t.table.c_str());
+    DUCKDB_LOG_INFO("binlog applier: DuckDB copy of %s.%s %s after DDL",
+                    t.db.c_str(), t.table.c_str(),
+                    attribute_only ? "updated (attributes)" : "refreshed");
+    // An attribute-only update is not a refresh (nothing was rebuilt when
+    // only history_undo_days changed).
     std::lock_guard<std::mutex> lk(m_mutex);
-    m_ddl_refreshes++;
+    if (!attribute_only) m_ddl_refreshes++;
     return;
   }
   if (sql_errno == ER_NO_SUCH_TABLE) {

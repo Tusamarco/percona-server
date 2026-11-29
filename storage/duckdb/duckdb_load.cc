@@ -51,7 +51,9 @@
 #include "storage/duckdb/duckdb_binlog_reader.h"  // expiry_warning
 #include "storage/duckdb/duckdb_collation.h"
 #include "storage/duckdb/duckdb_lake.h"
+#include "storage/duckdb/duckdb_history_requests.h"
 #include "storage/duckdb/duckdb_log.h"
+#include "storage/duckdb/duckdb_session.h"  // is_internal_session
 #include "storage/duckdb/duckdb_progress.h"
 #include "storage/duckdb/duckdb_registry.h"
 #include "storage/duckdb/duckdb_types.h"
@@ -130,12 +132,15 @@ bool check_binlog_settings(THD *thd, bool retain_history, std::string *err) {
   return true;
 }
 
-// SECONDARY_ENGINE_ATTRIBUTE: a JSON object with retain_history (boolean) and
-// adopt_history_from ("db.table" or "table", DWL#3 step 3b).
+// SECONDARY_ENGINE_ATTRIBUTE: a JSON object with retain_history (boolean),
+// adopt_history_from ("db.table" or "table", DWL#3 step 3b) and
+// history_undo_days (a positive integer, DWL#8 undo).
 bool parse_attributes(const TABLE_SHARE &share, bool *retain_history,
-                      std::string *adopt_from, std::string *err) {
+                      std::string *adopt_from, unsigned *undo_days,
+                      std::string *err) {
   *retain_history = false;
   adopt_from->clear();
+  *undo_days = 0;
   const LEX_CSTRING &attr = share.secondary_engine_attribute;
   if (attr.length == 0) return false;
   rapidjson::Document doc;
@@ -151,6 +156,9 @@ bool parse_attributes(const TABLE_SHARE &share, bool *retain_history,
     } else if (key == "adopt_history_from" && it->value.IsString() &&
                it->value.GetStringLength() > 0) {
       *adopt_from = it->value.GetString();
+    } else if (key == "history_undo_days" && it->value.IsUint() &&
+               it->value.GetUint() > 0) {
+      *undo_days = it->value.GetUint();
     } else {
       *err = "unknown or invalid SECONDARY_ENGINE_ATTRIBUTE key '" + key + "'";
       return true;
@@ -233,6 +241,17 @@ constexpr const char *kBuildSuffix = "__duckdb_build";
 // Refresh requests from the binlog reader (DWL#4 step 4d).
 std::mutex g_refresh_mutex;
 std::map<std::pair<std::string, std::string>, ColumnRenames> g_refresh;
+
+// Attribute-only changes (DWL#8): ALTER TABLE ... SECONDARY_ENGINE_ATTRIBUTE
+// alone, read by the binlog reader; applied without a refresh when
+// retain_history does not change.
+std::mutex g_attribute_mutex;
+std::set<std::pair<std::string, std::string>> g_attribute_only;
+
+bool take_attribute_update(const std::string &db, const std::string &table) {
+  std::lock_guard<std::mutex> guard(g_attribute_mutex);
+  return g_attribute_only.erase({db, table}) > 0;
+}
 
 bool take_refresh(const std::string &db, const std::string &table,
                   ColumnRenames *renames) {
@@ -512,7 +531,8 @@ bool compare_history_structure(
       "database_name = 'lake' AND schema_name = " +
       quote_literal(copy_db) + " AND table_name = " +
       quote_literal(copy_table) +
-      " AND column_name <> '__archived_at' AND NOT starts_with(column_name, "
+      " AND column_name <> '__archived_at' AND column_name <> '__deleted_by' "
+      "AND NOT starts_with(column_name, "
       "'__w_') AND NOT starts_with(column_name, '__n_') ORDER BY "
       "column_index";
   if (duckdb_query(c, sql.c_str(), &res) == DuckDBError) {
@@ -599,6 +619,46 @@ void cancel_refresh(const std::string &db, const std::string &table) {
   g_refresh.erase({db, table});
 }
 
+void request_attribute_update(const std::string &db, const std::string &table) {
+  std::lock_guard<std::mutex> guard(g_attribute_mutex);
+  g_attribute_only.insert({db, table});
+}
+
+void cancel_attribute_update(const std::string &db, const std::string &table) {
+  std::lock_guard<std::mutex> guard(g_attribute_mutex);
+  g_attribute_only.erase({db, table});
+}
+
+// ALTER TABLE ... SECONDARY_ENGINE_ATTRIBUTE that only changes
+// history_undo_days (DWL#8): the registry and the undo column, no rebuild.
+// Removing the attribute makes the pending requests final first.
+static bool apply_undo_attribute(THD *thd, const std::string &db,
+                                 const std::string &name, unsigned old_days,
+                                 unsigned new_days) {
+  const std::string full = db + "." + name;
+  std::string err;
+  if (old_days > 0 && new_days == 0 &&
+      history_finalize_table(db, name, "undo removed", &err))
+    return report("cannot make the pending history requests final: " + err);
+  auto con = Lake::instance().connect(thd, &err);
+  if (!con) return report(err);
+  std::lock_guard<std::mutex> apply_guard(Lake::instance().apply_mutex());
+  const std::string column =
+      new_days > 0 ? "ALTER TABLE " + lake_table(db, name) +
+                         " ADD COLUMN IF NOT EXISTS \"__deleted_by\" UBIGINT"
+                   : "ALTER TABLE " + lake_table(db, name) +
+                         " DROP COLUMN IF EXISTS \"__deleted_by\"";
+  if (con->run(column, &err) ||
+      con->run("UPDATE lake.__mysql.tables SET undo_days = " +
+                   std::to_string(new_days) + registry_where(db, name),
+               &err))
+    return report("cannot change history_undo_days of " + full + ": " + err);
+  Registry::instance().set_undo_days(db, name, new_days);
+  DUCKDB_LOG_INFO("%s: history_undo_days %u -> %u (no refresh of the copy)",
+                  full.c_str(), old_days, new_days);
+  return false;
+}
+
 bool load_table_into_lake(THD *thd, const TABLE &table) {
   const auto start = std::chrono::steady_clock::now();
   const std::string db = table.s->db.str;
@@ -612,10 +672,15 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
     return report(fk);
   bool retain_history;
   std::string adopt_spec;
-  if (parse_attributes(*table.s, &retain_history, &adopt_spec, &err))
+  unsigned undo_days = 0;
+  if (parse_attributes(*table.s, &retain_history, &adopt_spec, &undo_days,
+                       &err))
     return report(err);
   if (!adopt_spec.empty() && !retain_history)
     return report("adopt_history_from requires \"retain_history\": true");
+  if (undo_days > 0 && !retain_history)
+    return report("history_undo_days requires \"retain_history\": true");
+
   const std::string full = db + "." + name;
   const bool check_only = history_check_only(thd);
 
@@ -673,8 +738,31 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
   // A classic copy is never replaced: SECONDARY_UNLOAD first.
   LoadedTable *existing = Registry::instance().find(db, name);
   ColumnRenames column_renames;
+  // An attribute-only change that keeps retain_history: metadata only
+  // (DWL#8: history_undo_days), the copy is not rebuilt.
+  const bool attribute_only =
+      existing != nullptr && take_attribute_update(db, name);
+  // Above the global maximum: an explicit SECONDARY_LOAD is refused; through
+  // DDL (the applier) the value is capped, never a stale copy for a setting.
+  if (undo_days > history_undo_max_days()) {
+    const bool from_ddl = attribute_only || (existing != nullptr &&
+                                             is_internal_session(thd));
+    if (!from_ddl)
+      return report("history_undo_days " + std::to_string(undo_days) +
+                    " is above duckdb_history_undo_max_retention_days (" +
+                    std::to_string(history_undo_max_days()) + ")");
+    DUCKDB_LOG_WARNING(
+        "%s: history_undo_days %u is above "
+        "duckdb_history_undo_max_retention_days; using %u",
+        full.c_str(), undo_days, history_undo_max_days());
+    undo_days = history_undo_max_days();
+  }
+  if (attribute_only && existing->retain_history == retain_history)
+    return apply_undo_attribute(thd, db, name, existing->undo_days,
+                                undo_days);
   const bool ddl_refresh =
-      existing != nullptr && take_refresh(db, name, &column_renames);
+      existing != nullptr &&
+      (take_refresh(db, name, &column_renames) || attribute_only);
   std::string src_db = db, src_table = name;  // the copy replaced
   bool takeover = false;  // reattach, resync or adopt: structure must match
   bool resync = false;
@@ -739,6 +827,16 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
   if (!check_only &&
       check_binlog_settings(thd, retain_history, &err))
     return report(err);
+
+  // Undo marks are never carried through a rebuild (DWL#8): the pending
+  // requests on the copies replaced become final first.
+  if (!check_only && replace) {
+    std::string fe;
+    if (history_finalize_table(db, name, ddl_refresh ? "DDL" : "reload",
+                               &fe) ||
+        (adopt && history_finalize_table(src_db, src_table, "reload", &fe)))
+      return report("cannot make the pending history requests final: " + fe);
+  }
 
   auto con = Lake::instance().connect(thd, &err);
   if (!con) return report(err);
@@ -1005,7 +1103,7 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
                            "INSERT INTO lake.__mysql.tables (db, tbl, "
                            "retain_history, state, load_gtid_set, loaded_at, "
                            "load_binlog_file, load_binlog_pos, pk_columns, "
-                           "weight_columns) VALUES (" +
+                           "weight_columns, undo_days) VALUES (" +
                                quote_literal(db) + ", " + quote_literal(name) +
                                ", " + (retain_history ? "true" : "false") +
                                ", 'loaded', " + quote_literal(gtids) +
@@ -1013,7 +1111,8 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
                                quote_literal(load_position.file) + ", " +
                                std::to_string(load_position.pos) + ", " +
                                quote_literal(join_names(pk_names)) + ", " +
-                               quote_literal(weight_names) + ")",
+                               quote_literal(weight_names) + ", " +
+                               std::to_string(undo_days) + ")",
                            e) ||
                    run_sql(c, "COMMIT", e);
           },
@@ -1023,7 +1122,20 @@ bool load_table_into_lake(THD *thd, const TABLE &table) {
   // A refresh updates the entry in place: handlers keep its lock.
   if (adopt) Registry::instance().remove(src_db, src_table);
   Registry::instance().add(db, name, retain_history, gtids, load_position,
-                           join_names(pk_names), weight_names);
+                           join_names(pk_names), weight_names, undo_days);
+  // DWL#8 undo: the column of the rows marked by an undoable delete, added
+  // after the swap (the load appends whole chunks of the other columns;
+  // adding a column is metadata only in DuckDB).
+  if (undo_days > 0) {
+    std::string ue;
+    if (con->run("ALTER TABLE " + lake_table(db, name) +
+                     " ADD COLUMN IF NOT EXISTS \"__deleted_by\" UBIGINT",
+                 &ue))
+      DUCKDB_LOG_WARNING(
+          "%s: cannot add the undo column (__deleted_by): %s; history "
+          "requests on it keep no undo until it is loaded again",
+          full.c_str(), ue.c_str());
+  }
   const double secs =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
           .count();
@@ -1057,6 +1169,9 @@ bool unload_table_from_lake(THD *thd, const char *db, const char *table,
     return false;
 
   std::string err;
+  // Pending history requests become final before the copy goes (DWL#8).
+  if (history_finalize_table(db, table, "unload", &err))
+    return report("cannot make the pending history requests final: " + err);
   auto con = Lake::instance().connect(thd, &err);
   if (!con) return report(err);
   // The binlog applier must not write the table while we drop it or mark it

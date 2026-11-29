@@ -65,6 +65,11 @@ struct LoadedTable {
     applied but differs from InnoDB, so it is not offloaded until a reload.
   */
   bool diverged{false};
+  /** Days history requests can be undone ("history_undo_days"); 0: none. */
+  unsigned undo_days{0};
+  /** Rows marked by an undoable delete are in the copy (DWL#8): queries
+      hide them. In memory only; set again when the lake opens. */
+  bool has_marks{false};
   /** Primary key column names (\x1f separated); empty for copies loaded
       before step 3b until the applier records it. */
   std::string pk_columns;
@@ -103,6 +108,8 @@ struct TableState {
   bool refresh_pending{false};
   /** Live rows changed by a history request (DWL#8): no offload. */
   bool diverged{false};
+  unsigned undo_days{0};
+  bool has_marks{false};
   std::string pending_renames;
   std::string pk_columns;
   std::string weight_columns;
@@ -137,7 +144,7 @@ class Registry {
   void add(const std::string &db, const std::string &table,
            bool retain_history, const std::string &load_gtid_set,
            const BinlogPos &load_position, const std::string &pk_columns,
-           const std::string &weight_columns);
+           const std::string &weight_columns, unsigned undo_days = 0);
   /** Records the primary key of a copy loaded before step 3b. */
   void set_pk_columns(const std::string &db, const std::string &table,
                       const std::string &pk_columns);
@@ -172,6 +179,11 @@ class Registry {
   void mark_stale(const std::string &db, const std::string &table);
   /** The copy differs from InnoDB (DWL#8, force); cleared by a reload. */
   void mark_diverged(const std::string &db, const std::string &table);
+  /** DWL#8 undo: the table's "history_undo_days", and whether it has rows
+      marked by an undoable delete. */
+  void set_undo_days(const std::string &db, const std::string &table,
+                     unsigned days);
+  void set_marks(const std::string &db, const std::string &table, bool marks);
   void mark_refresh_pending(const std::string &db, const std::string &table,
                             const std::string &pending_renames);
   /**

@@ -651,6 +651,26 @@ std::string renamed(const DdlStatement &d) {
   return out;
 }
 
+// SECONDARY_ENGINE_ATTRIBUTE alone is not a refresh: the load decides
+// (DWL#8: history_undo_days is metadata only). With another change it is.
+TEST(DuckdbDdl, AttributeOnly) {
+  const DdlStatement a = parse_ddl(
+      "ALTER TABLE h SECONDARY_ENGINE_ATTRIBUTE = '{\"retain_history\": true, "
+      "\"history_undo_days\": 1}'",
+      "w", false);
+  EXPECT_EQ(refreshed(a), "");
+  ASSERT_EQ(a.attribute_only.size(), 1u);
+  EXPECT_EQ(a.attribute_only[0].db, "w");
+  EXPECT_EQ(a.attribute_only[0].table, "h");
+  EXPECT_FALSE(a.empty());
+  const DdlStatement b =
+      parse_ddl("ALTER TABLE h ADD COLUMN c INT, SECONDARY_ENGINE_ATTRIBUTE "
+                "= '{}'",
+                "w", false);
+  EXPECT_EQ(refreshed(b), "w.h");
+  EXPECT_TRUE(b.attribute_only.empty());
+}
+
 TEST(DuckdbDdl, AlterChangesRefresh) {
   EXPECT_EQ(refreshed(parse_ddl("ALTER TABLE mill1 MODIFY v BIGINT", "w",
                                 false)),

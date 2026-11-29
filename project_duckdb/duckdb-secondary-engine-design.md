@@ -645,7 +645,9 @@ Design agreed 2026-11-28 (DWL-08). Phase 1 done 2026-11-28:
 `duckdb_history_delete` and `duckdb_history_count` in local mode, force and
 the `DIVERGED` state, the request log. Phase 2 done 2026-11-29:
 `duckdb_history_update` with constant values stored as a load stores
-them. Undo and the replicated mode follow.
+them. Phase 3 done 2026-11-29: undo per table (attribute, row marks,
+measured cost +3% to +14% on FULL queries during the window for a
+clustered delete). The replicated mode follows.
 
 - Two loadable functions registered by the plugin, available as soon as
   it is loaded, in every database: `SELECT duckdb_history_delete('DELETE
@@ -660,11 +662,15 @@ them. Undo and the replicated mode follow.
   `replicate = TRUE`: a plugin session writes the request to
   `__duckdb.history_requests` (own GTID), and every server's applier
   applies it at that position.
-- Undo: the deleted rows / old values are kept for
-  `duckdb_history_undo_retention_days` (default 7);
-  `duckdb_history_undo(<id>)` restores them on the server where the
-  request ran; each server's binlog applier deletes expired undo copies
-  when idle; `duckdb_history_undo_purge(<id>)` drops one at once.
+- Undo (revised 2026-11-29): only on tables with the attribute
+  `"history_undo_days": N` (N up to `duckdb_history_undo_max_retention_days`,
+  default 1), never for live rows. A delete marks the archived rows
+  (`__deleted_by`, invisible to queries) instead of copying them; an update
+  keeps only the changed columns' old values. `duckdb_history_undo(<id>)`
+  restores on the server where the request ran; each server's binlog
+  applier makes requests final when their window ends, when idle;
+  `duckdb_history_undo_purge(<id>)` does it at once; `SET SESSION
+  duckdb_history_undo = OFF` skips undo (legal erasure).
 - Privilege `DUCKDB_HISTORY_ADMIN` plus DELETE / UPDATE on the table.
 
 ## Operations
@@ -732,7 +738,7 @@ Features:
 
 Also in the POC: build integration (Build and source integration), all variables except encryption, startup sequence and location checks, `duckdb_enable`, status variables for lag and offload.
 
-6. History maintenance (in progress, DWL#8; phases 1-2 done): `duckdb_history_delete` /
+6. History maintenance (in progress, DWL#8; phases 1-3 done): `duckdb_history_delete` /
    `duckdb_history_update`, local by default or replicated, with undo.
 
 Out of the POC: encryption, `binlog_encryption`, DROP PARTITION as purge, the separate `orders_history` name, XtraBackup integration, compaction scheduling, write-and-read statements under FULL (rejected). Added to the POC during development: the freshness wait (`duckdb_offload_wait_applied`), DDL on loaded and history tables (refresh with archived rows kept), weight columns for every collation, the types YEAR / BIT / TIME / ENUM / SET, exact decimal division, `duckdb_offload_min_rows`, lake relocation, `INFORMATION_SCHEMA.DUCKDB_TABLES`, foreign keys.
@@ -1144,11 +1150,16 @@ history)
 - [x] Phase 2 (2026-11-29): `duckdb_history_update` with constant SET
       values stored exactly as a load stores them (MTR
       `history_request_update`).
-- [ ] Phases 3-4: undo, replicated mode.
+- [x] Phase 3 (2026-11-29): undo, opt-in per table (`history_undo_days`,
+      at most 1 day by default), row marks for deletes, the changed columns
+      for updates, never live rows, end of the window by the applier, an
+      undo-only attribute change without refresh (MTR
+      `history_request_undo`; cost measured in DWL-08).
+- [ ] Phase 4: replicated mode.
 - [ ] `duckdb_history_delete` / `duckdb_history_update` (DWL#8): loadable
       functions, WHERE required, MySQL semantics through the offload
       translator, `force`, local by default or replicated through
-      `__duckdb.history_requests`, undo with expiry by the applier,
+      `__duckdb.history_requests`, undo per table (attribute, row marks),
       `DIVERGED` state, `DUCKDB_HISTORY_ADMIN`. Design agreed; open points
       in DWL-08 (dry run, retention 0 per request).
 
