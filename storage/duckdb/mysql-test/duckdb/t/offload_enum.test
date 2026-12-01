@@ -84,8 +84,9 @@
 --source ../include/duckdb_refused.inc
 --let $query= SELECT x.e FROM (SELECT e FROM et WHERE id < 10 LIMIT 100) x ORDER BY x.e
 --source ../include/duckdb_refused.inc
+--echo # LIKE on the SET value under its collation: mysql_like() (DWL#9 2a)
 --let $query= SELECT id FROM et WHERE s LIKE '%green%' ORDER BY id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 --let $query= SELECT DISTINCT es FROM et ORDER BY es
 --source ../include/duckdb_refused.inc
 

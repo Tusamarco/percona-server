@@ -43,10 +43,8 @@ Got one of the listed errors
 SET SESSION use_secondary_engine = FORCED;
 SELECT x.e FROM (SELECT e FROM et WHERE id < 10 LIMIT 100) x ORDER BY x.e;
 Got one of the listed errors
+# LIKE on the SET value under its collation: mysql_like() (DWL#9 2a)
 # SELECT id FROM et WHERE s LIKE '%green%' ORDER BY id
-SET SESSION use_secondary_engine = FORCED;
-SELECT id FROM et WHERE s LIKE '%green%' ORDER BY id;
-Got one of the listed errors
 # SELECT DISTINCT es FROM et ORDER BY es
 SET SESSION use_secondary_engine = FORCED;
 SELECT DISTINCT es FROM et ORDER BY es;

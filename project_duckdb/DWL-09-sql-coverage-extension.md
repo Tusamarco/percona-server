@@ -1,6 +1,6 @@
 # DWL#9: SQL coverage extension
 
-Affects: Percona Server 9.7 — Status: planned (created 2026-11-28) — Target: Beta (high priority items), GA (the rest)
+Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, step 2a LIKE done 2026-12-01; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -55,7 +55,208 @@ DuckDB).
 
 ## Low Level Design
 
-To write when the work starts (design note for Marco's review first).
+### Item 2: strings under `_ci` and other non-binary collations (design note, 2026-11-30, for Marco's review)
+
+Order agreed 2026-11-30: item 2 first, then window functions (item 1).
+
+#### What is refused today, and where
+
+All in the generator; each refusal sends the query to InnoDB.
+
+| Construct | Refusal | Where |
+|---|---|---|
+| `col LIKE 'pattern'` on a non-binary collation | `collation:<col> (<collation>)` | `duckdb_offload_functions.cc: Generator::function()`, `LIKE_FUNC` |
+| A string **expression** (not a column, not a constant) compared, grouped, ordered, in IN, MIN / MAX: `UPPER(name) = 'X'`, `GROUP BY SUBSTRING(name, 1, 3)` | `collation:expression (<collation>)` | `duckdb_offload_strings.cc: Generator::weight_expr()`, the single place that gives a weight |
+| `SELECT DISTINCT name` / `UNION` (DISTINCT) / `INTERSECT` / `EXCEPT` on a `_ci` column or expression | `collation:...` (`distinct_padded_string` / `set_operation_padded_string` for PAD SPACE binary) | `duckdb_offload_blocks.cc` (DISTINCT list, set operations) |
+| `INSTR` / `LOCATE` with a non-binary argument | `collation:...` | `duckdb_offload_functions.cc`, string functions |
+| `IN (subquery)` on non-RAW strings | `in_subquery_collation` | `duckdb_offload_blocks.cc` |
+| Simple `CASE x WHEN ...` on non-RAW strings | `collation:...` | `duckdb_offload_functions.cc`, `CASE_FUNC` |
+
+Columns compare, group and order exactly already (stored weight columns
+`__w_<col>`, DWL-06 A1/A2); constants get their weight computed by the
+generator. What is missing is a weight (or a match) computed **at query
+time**, inside DuckDB.
+
+#### How MySQL does it (what we must reproduce)
+
+- **LIKE** (`Item_func_like` → the collation's `wildcmp`, e.g.
+  `strings/ctype-uca.cc: my_wildcmp_uca_impl()`): **character by
+  character**, each pattern character against one string character with
+  `my_uca_charcmp()` (equal weights), `_` = one character, `%` = any
+  sequence (recursion per `%`), the escape character. It is **not** a
+  comparison of whole-string weights: under `utf8mb4_0900_ai_ci`
+  `'ß' = 'ss'` is true but `'ß' LIKE 'ss'` is false; `'a' LIKE 'á'` is
+  true. Trailing spaces count (no PAD SPACE in LIKE).
+- **Comparison, GROUP BY, DISTINCT, ORDER BY**: the collation's
+  `strnncollsp` / `strnxfrm`, i.e. the weight string we already store for
+  columns.
+- **INSTR / LOCATE**: the collation's `instr` (character positions).
+
+So neither DuckDB's LIKE / ILIKE nor `strip_accents()`, nor DuckDB's ICU
+collations, can be exact: contractions, expansions (ß), ignorable
+characters, the Turkish i and the per-character LIKE rule all differ.
+
+#### Proposal: MySQL's own code as DuckDB functions
+
+The plugin registers DuckDB scalar functions, written in C++ in the
+plugin, that call MySQL's collation code (`CHARSET_INFO`) on the values:
+exact by construction, since it is the same code InnoDB's queries use.
+
+| DuckDB function (internal) | Calls | Unlocks |
+|---|---|---|
+| `mysql_like(s VARCHAR, pattern BLOB, escape INTEGER, coll INTEGER) → BOOLEAN` | `cs->coll->wildcmp` | LIKE / NOT LIKE on any collation |
+| `mysql_weight(s VARCHAR, coll INTEGER) → BLOB` | `strnxfrm` (`collation_weight_utf8()`, already used by loads) | every place `weight_expr()` serves: comparisons, IN, BETWEEN, GROUP BY, ORDER BY, MIN / MAX, CASE, IN (subquery) on string expressions |
+| `mysql_instr(s VARCHAR, sub BLOB, coll INTEGER) → BIGINT` | `cs->coll->instr` | INSTR / LOCATE / POSITION |
+
+- **Registration**: once, when the lake opens, with the C API
+  (`duckdb_create_scalar_function`, `duckdb_register_scalar_function`);
+  DuckDB puts it in the system catalog, visible to every connection
+  (`src/main/capi/v1/scalar_function-c.cpp`). Not persisted in the file.
+- **Threads**: DuckDB runs the function in its own worker threads.
+  MySQL's collation functions are pure (read-only tables, the collation
+  already initialised by the query's column, in the server thread, before
+  DuckDB runs). The recursion guard `my_string_stack_guard` checks the
+  stack only when `current_thd` is set (`sql/mysqld.cc:
+  check_enough_stack_size()`), so in DuckDB's threads there is no check.
+  The recursion goes one level deeper per `%` of the pattern (consecutive
+  `%%` count once), about 128 bytes per level (MySQL's own estimate, in the
+  comment of that function): the generator refuses patterns with more than
+  **256** `%` (about 32 KB of stack, against the megabytes of a DuckDB
+  worker thread). It is a stack bound, not a performance rule (revised
+  2026-12-01; the first draft said 16, far more cautious than needed).
+- **Charsets**: the copy stores text as UTF-8. For `utf8mb4`, `utf8mb3`
+  and `ascii` the bytes go to MySQL as they are; other charsets (latin1,
+  cp1251, ...) are converted from UTF-8 first, as `collation_weight_utf8()`
+  does. Constants (pattern, search string) are converted to the
+  collation's charset by the generator, once, and passed as BLOB.
+- **NULL**: DuckDB's default NULL handling (NULL in, NULL out) is MySQL's
+  for all three.
+- **Errors**: no exception leaves the function; a conversion error stops
+  the query with a marker, which becomes a refusal (InnoDB answers), as
+  the grouped-value check does today.
+- **Columns keep their stored weights**: `mysql_weight()` is used only for
+  expressions; a plain column still uses `__w_<col>` (no cost added to
+  what works today).
+
+#### DISTINCT and set operations
+
+`SELECT DISTINCT name` under `_ci` returns one spelling per group of equal
+values ('Rome', 'ROME'): MySQL shows the first row it meets. We reuse the
+rule GROUP BY already follows (`Generator::grouped_value()`): DISTINCT is
+written as GROUP BY the weight, and the value shown is the one of the
+smallest primary key on one table, or, in a join, the group's only
+spelling, checked in the query itself (more than one spelling: the marker
+refusal, InnoDB answers). `UNION` / `INTERSECT` / `EXCEPT` (DISTINCT):
+the same check per group (the first row met in a UNION depends on the
+order of the blocks; we do not reproduce it, we only accept groups with
+one spelling).
+
+#### Steps (each with its MTR test, OFF against FORCED)
+
+| Step | Content | Test |
+|---|---|---|
+| 2a | Function registration, `mysql_like()`, LIKE / NOT LIKE on every collation (escape, `_`, `%`, contractions, ß, Turkish i, ignorables, trailing spaces, latin1 / cp1251 columns) | `offload_like_ci` |
+| 2b | `mysql_weight()` for string expressions: comparisons, IN, GROUP BY, ORDER BY, MIN / MAX, CASE, IN (subquery) | `offload_string_expr_ci` |
+| 2c | DISTINCT and set operations on `_ci` strings | `offload_distinct_ci` |
+| 2d | INSTR / LOCATE / POSITION (`mysql_instr()`) | in `offload_string_expr_ci` |
+
+All on the edge data of `offload_edge_strings`, under its 8 collations;
+TPC-H 22 of 22 unchanged; the offload reason list, the SQL coverage
+tracker and HOWTO section 6 updated per step.
+
+#### Cost, to measure in 2a
+
+A function call per row, opaque to DuckDB: no filter pushdown into the
+scan and no pruning by statistics for that condition (other conditions of
+the WHERE still prune). The work per row is what MySQL does per row, but
+on DuckDB's threads in parallel and over columnar data. We measure
+`LIKE '%x%'` on a 10-million-row `_ci` column against InnoDB on the
+release build; if the cost is high, a later optimisation is a prefilter
+DuckDB can push down (for example a necessary condition on the weight
+column for `LIKE 'prefix%'`), never replacing the exact check.
+
+Time grows with the shape of the pattern, not with the number of `%`
+alone: `'abc%'`, `'%abc%'`, `'%a%b%'` are about linear per row, while a
+backtracking pattern (a long string of `a` against `'%a%a%...%c'`, which
+fails only at its end) can cost about the length of the string raised to
+the number of `%` segments. MySQL pays the same, with the same function
+on the same values; DuckDB spreads the rows over its threads, but checks
+KILL QUERY only between chunks of rows, not inside one call (MySQL cannot
+interrupt one call either). In 2a we also measure such a pattern with 8,
+16 and 32 `%` on DuckDB and on InnoDB and report both.
+
+#### Not in item 2
+
+- UPPER / LOWER and REGEXP (item 10): `mysql_*` functions on `cs->cset`
+  could do them later the same way.
+- FIND_IN_SET, STRCMP, FIELD on `_ci` strings: after 2b they reduce to
+  weight comparisons; added if real queries need them.
+
+#### Decisions for Marco
+
+1. MySQL's collation code inside DuckDB's threads, through registered
+   functions: the core idea of this note.
+2. Patterns with more than 256 `%` refused (a stack bound outside
+   MySQL's threads; time is measured, not limited).
+3. DISTINCT / UNION on `_ci`: the GROUP BY rule (first row by primary key
+   on one table, otherwise only single-spelling groups).
+4. The order of the steps 2a to 2d.
+
+All four agreed by Marco on 2026-12-01.
+
+#### Step 2a as implemented (2026-12-01)
+
+- `duckdb_mysql_functions.cc/.h` (new): `mysql_like(s VARCHAR, pattern
+  BLOB, escape INTEGER, collation INTEGER) → BOOLEAN`, a DuckDB C API
+  scalar function calling the collation's `wildcmp` as
+  `Item_func_like::val_int()` does (a wildcard that is the escape
+  character is not a wildcard; NULL in, NULL out). Values of character
+  sets other than utf8mb4 / utf8mb3 / ascii are converted from the copy's
+  UTF-8 first. No exception leaves the function (errors through
+  `duckdb_scalar_function_set_error`). Registered by `Lake::open_duckdb()`
+  right after the admin connection, in DuckDB's system catalog.
+- Generator (`duckdb_offload_functions.cc`, `LIKE_FUNC`): the path is
+  chosen by the LIKE's own collation (`compare_collation()`), not the
+  column's: binary collations keep DuckDB's LIKE, every other collation
+  calls `mysql_like()` with the pattern converted to the collation's
+  character set (a BLOB literal; `blob_literal()` now shared from
+  `duckdb_offload_strings.cc`), MySQL's escape value (any character, not
+  only ASCII) and the collation number. `col COLLATE x LIKE ...` looks
+  through the COLLATE (same text, collation x). New refusals:
+  `like_pattern_wildcards` (more than 256 `%`, `kMaxLikeWildcards`),
+  `like_pattern_charset`, `like_padded_char` (a CHAR column under
+  `PAD_CHAR_TO_FULL_LENGTH`).
+- Before 2a, a binary column under a non-binary LIKE (`bn LIKE 'É%'
+  COLLATE utf8mb4_0900_ai_ci`) was refused (`unsupported_literal`, checked
+  on the `duckdb-poc` code): never a wrong result; now it is offloaded.
+- MTR: `offload_like_ci` (new, 40 queries against InnoDB: accents and
+  case, ß, Turkish i, emoji with modifiers, Å / AA, trailing spaces and
+  tabs, latin1 and cp1251 columns, CHAR, ESCAPE including `ESCAPE 'é'`
+  and `ESCAPE '_'`, NOT LIKE, NULL, COLLATE on either side, expressions,
+  the 256 `%` limit). Four tests expected a LIKE to be refused and now
+  compare it with InnoDB instead: `offload_like` (`latin1_general_ci`),
+  `offload_enum` (a SET column), `offload_cast` (`CAST(i AS CHAR)`),
+  `offload_refusals` (a `_ci` column).
+- Cost (`perf/like_ci_setup.sql`, `perf/like_ci_run.sh`,
+  `perf/results-2026-12-01-like-ci.txt`; release build, 10 million rows
+  under `utf8mb4_0900_ai_ci`, best of 3, results identical):
+
+  | Query | InnoDB | DuckDB |
+  |---|---|---|
+  | `LIKE '%strasse%'` | 3.51 s | 0.58 s |
+  | `LIKE 'straße%'` | 2.14 s | 0.18 s |
+  | `LIKE '%muller%sud%'` | 3.32 s | 0.49 s |
+  | `LIKE 'caf_ %'` | 2.02 s | 0.18 s |
+  | `GROUP BY name LIKE 'i%'` | 3.87 s | 0.19 s |
+  | `'%a' x k || '%c'` on 200 rows of 24 `a`, k = 8, 16, 32 | 0.008-0.011 s | 0.010-0.014 s |
+
+  The function call per row (no pushdown) still leaves DuckDB 6 to 20
+  times faster here. The backtracking pattern, expected to cost about
+  the length of the string raised to the number of `%`, is linear on both
+  sides: `wildcmp` returns "not found" as soon as the deepest level cannot
+  find the next literal, which ends every level above it. The estimate of
+  this note was wrong for that shape; other shapes were not searched. The
+  256 limit stays, for the stack.
 
 ## Test Plan
 

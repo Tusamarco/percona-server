@@ -68,8 +68,9 @@
 --source ../include/duckdb_refused.inc
 --let $query= SELECT d.grp, d.grp IN (SELECT name FROM dim) FROM dim d ORDER BY 1
 --source ../include/duckdb_refused.inc
+--echo # LIKE on a _ci column: offloaded since DWL#9 2a (mysql_like())
 --let $query= SELECT COUNT(*) FROM cw WHERE c LIKE 'a%'
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 --let $query= SELECT DISTINCT c FROM cw ORDER BY c
 --source ../include/duckdb_refused.inc
 --let $query= SELECT c FROM cw WHERE id < 10 UNION SELECT c FROM cwd ORDER BY 1

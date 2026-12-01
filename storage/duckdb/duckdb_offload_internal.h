@@ -99,6 +99,7 @@ StrMode str_mode_cs(const CHARSET_INFO *cs);
 StrMode str_mode(const Item *item);
 bool exact_text(const Item *item, bool ordering);
 bool is_char_column(const Item *item);
+std::string blob_literal(const std::string &bytes);
 std::string pad_equal_key(const std::string &e);
 
 // duckdb_offload_functions.cc

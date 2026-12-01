@@ -1,0 +1,80 @@
+CREATE TABLE es (id INT PRIMARY KEY,
+ai VARCHAR(30) COLLATE utf8mb4_0900_ai_ci, ascs VARCHAR(30) COLLATE utf8mb4_0900_as_cs,
+gen VARCHAR(30) COLLATE utf8mb4_general_ci, uni VARCHAR(30) COLLATE utf8mb4_unicode_ci,
+tr VARCHAR(30) COLLATE utf8mb4_tr_0900_ai_ci, bn VARCHAR(30) COLLATE utf8mb4_bin,
+sw VARCHAR(30) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+cy VARCHAR(30) CHARACTER SET cp1251 COLLATE cp1251_general_ci,
+ch CHAR(10) COLLATE utf8mb4_0900_ai_ci)
+SECONDARY_ENGINE = duckdb;
+INSERT INTO es VALUES
+(1, 'é', 'é', 'é', 'é', 'é', 'é', 'é', 'Ёлка', 'é'),
+(2, 'é', 'é', 'é', 'é', 'é', 'é', 'e', 'ёлка', 'e'),
+(3, 'E', 'E', 'E', 'E', 'E', 'E', 'E', 'Елка', 'E'),
+(4, 'straße', 'straße', 'straße', 'straße', 'straße', 'straße', 'straße', 'Москва', 'straße'),
+(5, 'strasse', 'strasse', 'strasse', 'strasse', 'strasse', 'strasse', 'strasse', 'москва', 'strasse'),
+(6, 'İstanbul', 'İstanbul', 'İstanbul', 'İstanbul', 'İstanbul', 'İstanbul', 'Istanbul', 'МОСКВА', 'İstanbul'),
+(7, 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'x', 'istanbul'),
+(8, 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'Istanbul', 'x', 'ıstanbul'),
+(9, '👍', '👍', '👍', '👍', '👍', '👍', 'x', 'x', '👍'),
+(10, '👍🏽', '👍🏽', '👍🏽', '👍🏽', '👍🏽', '👍🏽', 'x', 'x', '👍🏽'),
+(11, 'a ', 'a ', 'a ', 'a ', 'a ', 'a ', 'a ', 'a ', 'a '),
+(12, 'a\t', 'a\t', 'a\t', 'a\t', 'a\t', 'a\t', 'a\t', 'a\t', 'a\t'),
+(13, 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a'),
+(14, 'Å', 'Å', 'Å', 'Å', 'Å', 'Å', 'Å', 'x', 'Å'),
+(15, 'AA', 'AA', 'AA', 'AA', 'AA', 'AA', 'AA', 'x', 'AA'),
+(16, 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c', 'a_b%c'),
+(17, 'aéb', 'aéb', 'aéb', 'aéb', 'aéb', 'aéb', 'aéb', 'x', 'aéb'),
+(18, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+ALTER TABLE es SECONDARY_LOAD;
+# Accents and case
+# SELECT id FROM es WHERE ai LIKE 'e' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'É%' ORDER BY id
+# SELECT id FROM es WHERE ascs LIKE 'e' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'a_b' ORDER BY id
+# SELECT id FROM es WHERE uni LIKE '%E' ORDER BY id
+# Sharp s: equal to 'ss', but one character for LIKE
+# SELECT id FROM es WHERE ai = 'strasse' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'strasse' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'stra_e' ORDER BY id
+# SELECT id FROM es WHERE gen LIKE 'stra_e' ORDER BY id
+# SELECT id FROM es WHERE uni LIKE 'stras%' ORDER BY id
+# Turkish i
+# SELECT id FROM es WHERE tr LIKE 'i%' ORDER BY id
+# SELECT id FROM es WHERE tr LIKE 'I%' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'i%' ORDER BY id
+# Emoji, Å and AA, trailing spaces and tabs
+# SELECT id FROM es WHERE ai LIKE '👍' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE '👍_' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'å' ORDER BY id
+# SELECT id FROM es WHERE sw LIKE 'å%' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'a' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'a_' ORDER BY id
+# SELECT id FROM es WHERE ch LIKE 'a%' ORDER BY id
+# latin1 and cp1251 columns
+# SELECT id FROM es WHERE sw LIKE 'E' ORDER BY id
+# SELECT id FROM es WHERE cy LIKE 'ё%' ORDER BY id
+# SELECT id FROM es WHERE cy LIKE '%ква' ORDER BY id
+# ESCAPE, NOT LIKE, NULL, in the select list
+# SELECT id FROM es WHERE ai LIKE 'a\_b\%c' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'a!_b%' ESCAPE '!' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'aé_b%' ESCAPE 'é' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'a_b%' ESCAPE '_' ORDER BY id
+# SELECT id FROM es WHERE ai NOT LIKE '%e%' ORDER BY id
+# SELECT id, ai LIKE 'e', ai NOT LIKE 'e' FROM es ORDER BY id
+# SELECT id, ai LIKE NULL FROM es ORDER BY id
+# COLLATE on either side; a binary column under a case-insensitive LIKE
+# SELECT id FROM es WHERE ai COLLATE utf8mb4_0900_as_cs LIKE 'e' ORDER BY id
+# SELECT id FROM es WHERE ai LIKE 'e' COLLATE utf8mb4_0900_as_cs ORDER BY id
+# SELECT id FROM es WHERE bn LIKE 'É%' COLLATE utf8mb4_0900_ai_ci ORDER BY id
+# SELECT id FROM es WHERE bn COLLATE utf8mb4_0900_ai_ci LIKE 'E%' ORDER BY id
+# Expressions
+# SELECT id FROM es WHERE CONCAT(ai, 'x') LIKE 'Ex' ORDER BY id
+# SELECT id FROM es WHERE SUBSTRING(ai, 2) LIKE 'STAN%' ORDER BY id
+# SELECT COUNT(*) FROM es WHERE ai LIKE '%' AND gen LIKE '%_%'
+# Refused: more than 256 '%' (the recursion of wildcmp is bounded)
+# SELECT id FROM es WHERE ai LIKE REPEAT('%', 300) ORDER BY id
+SET SESSION use_secondary_engine = FORCED;
+SELECT id FROM es WHERE ai LIKE REPEAT('%', 300) ORDER BY id;
+Got one of the listed errors
+# SELECT id FROM es WHERE ai LIKE REPEAT('%a', 256) ORDER BY id
+DROP TABLE es;

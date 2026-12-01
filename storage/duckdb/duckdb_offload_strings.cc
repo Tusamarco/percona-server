@@ -48,8 +48,6 @@ StrMode str_mode_cs(const CHARSET_INFO *cs) {
   return needs_weight(cs) ? StrMode::WEIGHT : StrMode::REFUSE;
 }
 
-namespace {
-
 // A BLOB literal of any bytes.
 std::string blob_literal(const std::string &bytes) {
   static const char hex[] = "0123456789ABCDEF";
@@ -61,8 +59,6 @@ std::string blob_literal(const std::string &bytes) {
   }
   return out + "'::BLOB";
 }
-
-}  // namespace
 
 StrMode str_mode(const Item *item) {
   return str_mode_cs(item->collation.collation);

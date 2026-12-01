@@ -66,9 +66,7 @@ SET SESSION use_secondary_engine = FORCED;
 SELECT id, CAST(dt AS TIME) FROM tc ORDER BY id;
 Got one of the listed errors
 # The result of CAST AS CHAR has the connection's collation
-# (utf8mb4_0900_ai_ci): LIKE and comparisons on it follow the collation rules.
+# (utf8mb4_0900_ai_ci): LIKE on it follows the collation rules, through
+# mysql_like() since DWL#9 2a.
 # SELECT id FROM tc WHERE CAST(i AS CHAR) LIKE '4%' ORDER BY id
-SET SESSION use_secondary_engine = FORCED;
-SELECT id FROM tc WHERE CAST(i AS CHAR) LIKE '4%' ORDER BY id;
-Got one of the listed errors
 DROP TABLE tc;

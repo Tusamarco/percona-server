@@ -66,9 +66,10 @@ SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES');
 --source ../include/duckdb_compare.inc
 SET SESSION sql_mode = @old_mode;
 
---echo # Refused
+--echo # A non-binary collation through COLLATE: mysql_like() since DWL#9 2a
+--echo # (refused before; offload_like_ci tests the non-binary collations)
 --let $query= SELECT id FROM lt WHERE v LIKE _latin1'ABC' COLLATE latin1_general_ci ORDER BY id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 
 DROP TABLE lt;
 --source ../include/cleanup.inc

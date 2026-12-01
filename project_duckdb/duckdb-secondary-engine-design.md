@@ -681,7 +681,7 @@ clustered delete). Phase 4 done 2026-11-29: the replicated mode.
 - Resource limits: `duckdb_memory_limit` and `duckdb_threads` are mandatory and dynamic.
 - DDL on a base table without history invalidates the secondary copy and requires a reload; with history, see Durability of the history.
 - Observability (implemented): 51 status variables (2026-11-29; applier state and position, applied position and GTID, batches, changes, pieces, purges and archived rows, DDL refreshes / renames / failures, offloaded and refused queries with the last reason, guard counters, executor pool) and `INFORMATION_SCHEMA.DUCKDB_TABLES`; the optimizer trace and EXPLAIN notes for offload. Since 2026-11-20 also the apply lag in seconds and in bytes across files, a numeric applier state, DuckDB memory and spill, the total offloaded query time, and a PMM / Grafana dashboard with custom queries (`monitoring/`). Still to do: time split between decode and commit, lake size on disk (Phased plan, phase 3).
-- Testing (implemented): MTR suite `duckdb` (51 tests on 2026-11-29, one with a source and a replica: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (43); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
+- Testing (implemented): MTR suite `duckdb` (52 tests on 2026-12-01, one with a source and a replica: plugin, applier, history, guard, super_read_only, foreign keys, transactions, DECIMAL overflow, LIKE, grouped CHAR, functions, INFORMATION_SCHEMA, cached tables, offload rules, the offload query and refusal lists, types); every query runs with use_secondary_engine OFF and FORCED and results are compared; unit tests (43); manual tests for restarts, replicas, semi-sync, relocation and performance (`manual-test-plan.md`).
 
 ## Build and source integration
 
@@ -878,7 +878,7 @@ DATE_FORMAT; NOT EXISTS as anti join; TPC-H 22/22, `tpch/README.md`).
 | =, <>, <, <=, >, >= ; BETWEEN ; IN (list) ; IS [NOT] NULL ; AND, OR, NOT | done | every collation through weight columns (step A) |
 | IS [NOT] TRUE / FALSE / UNKNOWN | done | |
 | NULL-safe equality `<=>` (IS NOT DISTINCT FROM) | missing | |
-| LIKE, ESCAPE | partial | every binary collation, PAD or not (2026-11-17), MySQL's default escape `\`; `_ci` and other non-binary missing |
+| LIKE, ESCAPE | yes | every binary collation, PAD or not (2026-11-17), MySQL's default escape `\`; every other collation through `mysql_like()`, MySQL's wildcmp run in DuckDB (DWL#9 2a, 2026-12-01); more than 256 `%` refused |
 | REGEXP / RLIKE (SIMILAR TO is not in MySQL) | missing | |
 | String compared with a number | missing | MySQL converts to DOUBLE |
 
@@ -1238,7 +1238,7 @@ Needed for general availability:
 | Packaging | One tarball; plugin size (about 1.5 GB with debug info, stripped release); ICU symbol clash between the server (ICU 77) and DuckDB's icu extension (hidden visibility, to test) | missing (DWL#21) |
 | Security and compliance | Encryption (designed, keyring component), erasure requests against history copies (a purge keeps the personal data), privileges reviewed | designed (DWL#19, DWL#17) |
 | Upgrade policy | DuckDB version upgrades and the storage format of the lake file (the one-time DuckLake migration exists since 2026-11-25) | missing (DWL#22) |
-| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 51 tests; 43 unit tests) (DWL#15) |
+| CI | MTR suite in CI, Clang build, ASAN / UBSAN runs of the applier and the offload | missing (MTR suite exists, 52 tests; 43 unit tests) (DWL#15) |
 | Documentation | Operations guide (sizing, monitoring, failure scenarios), beyond HOWTO and TUTORIAL | partial (DWL#23) |
 
 ### SQL gaps by priority
@@ -1255,7 +1255,7 @@ The work on them is DWL#9, SQL coverage extension (2026-11-28).
 | Done / partial | DATE_FORMAT, NOW() / CURRENT_DATE in expressions | 2026-11-24: done (week codes, TIMESTAMP arguments refused) | medium |
 | High | TIMESTAMPDIFF, STR_TO_DATE | Reports compute intervals and parse dates | medium |
 | Done / partial | Functions on TIMESTAMP columns | 2026-11-26: UTC and fixed-offset session zones; named zones still refused | medium (session time zone, as for constants) |
-| Medium | LIKE and string functions on `_ci` / non-binary collations | Most schemas use `utf8mb4_0900_ai_ci` | large, may stay partial |
+| Medium | LIKE and string functions on `_ci` / non-binary collations | Most schemas use `utf8mb4_0900_ai_ci` | in progress (DWL#9 item 2): LIKE done 2026-12-01; string expressions, DISTINCT, INSTR / LOCATE next |
 | Medium | ROLLUP / GROUPING SETS / GROUPING() | Report subtotals | medium |
 | Medium | STDDEV / VARIANCE, BIT_AND / OR / XOR, GROUP_CONCAT | Statistics; GROUP_CONCAT is very common in MySQL | small; medium for GROUP_CONCAT (separator, ORDER BY, `group_concat_max_len`) |
 | Medium | `<=>`, row constructors, string compared with a number | Generated SQL | small to medium |

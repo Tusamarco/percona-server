@@ -428,6 +428,98 @@ pays about a millisecond to start in DuckDB); primary key lookups and short
 index ranges are fast on InnoDB and stay there with the defaults;
 `duckdb_offload_min_rows = 0` turns its rule off.
 
+### 4.6 Text search with LIKE
+
+LIKE runs in DuckDB under every collation, with MySQL's own rules: the
+plugin runs MySQL's LIKE code inside DuckDB (since DWL-09 step 2a). A
+small table of names shows what those rules are:
+
+```sql
+CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, city VARCHAR(40) NOT NULL)
+  SECONDARY_ENGINE = duckdb;
+INSERT INTO customers VALUES
+  (1, 'José García', 'Málaga'), (2, 'jose garcia', 'Malaga'), (3, 'JOSE GARCÍA', 'MÁLAGA'),
+  (4, 'Jürgen Groß', 'Straße 5, Köln'), (5, 'Jurgen Gross', 'Strasse 5, Koln'),
+  (6, 'Ayşe Yıldız', 'İstanbul'), (7, 'Ayse Yildiz', 'Istanbul'),
+  (8, 'Zoë 100% Smith', 'Zürich'), (9, 'Zoe_Smith', 'Zurich');
+ALTER TABLE customers SECONDARY_LOAD;
+SET SESSION use_secondary_engine = FORCED;   -- DuckDB, or an error
+```
+
+The columns have the default collation, `utf8mb4_0900_ai_ci`: accents and
+case do not count.
+
+```sql
+SELECT id, name FROM customers WHERE name LIKE 'jose%' ORDER BY id;
+-- 1 José García, 2 jose garcia, 3 JOSE GARCÍA
+
+SELECT id, city FROM customers WHERE city LIKE 'istanbul' ORDER BY id;
+-- 6 İstanbul, 7 Istanbul
+```
+
+LIKE compares **character by character**, which is not always what `=`
+does. Under this collation `'ß' = 'ss'`, but for LIKE `ß` is one
+character and `ss` two:
+
+```sql
+SELECT id, city FROM customers WHERE city = 'strasse 5, koln' ORDER BY id;
+-- 4 Straße 5, Köln, 5 Strasse 5, Koln          (= : ß equals ss)
+
+SELECT id, city FROM customers WHERE city LIKE 'strasse%' ORDER BY id;
+-- 5 Strasse 5, Koln                           (LIKE: ß is not ss)
+
+SELECT id, city FROM customers WHERE city LIKE 'stra_e%' ORDER BY id;
+-- 4 Straße 5, Köln                            (_ matches the one character ß)
+
+SELECT id, name FROM customers WHERE name LIKE '%gross' ORDER BY id;
+-- 5 Jurgen Gross
+```
+
+That is MySQL's behaviour, and InnoDB gives the same rows: compare with
+`SET SESSION use_secondary_engine = OFF` and the same queries.
+
+A COLLATE clause changes the rules for one condition, here accents and
+case count:
+
+```sql
+SELECT id, name FROM customers WHERE name LIKE 'José%' COLLATE utf8mb4_0900_as_cs ORDER BY id;
+-- 1 José García
+```
+
+`%` and `_` in the data need an escape: `\` by default, or any character
+with ESCAPE:
+
+```sql
+SELECT id, name FROM customers WHERE name LIKE '%100\%%' ORDER BY id;          -- 8 Zoë 100% Smith
+SELECT id, name FROM customers WHERE name LIKE 'Zoe!_%' ESCAPE '!' ORDER BY id; -- 9 Zoe_Smith
+```
+
+See what DuckDB runs:
+
+```sql
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM customers WHERE name LIKE 'jose%';
+SHOW WARNINGS;
+```
+
+The note `DuckDB SQL` shows the condition as `mysql_like(t0."name",
+'\x6A\x6F\x73\x65\x25'::BLOB, 92, 255)`: the pattern (`jose%`, in the
+collation's character set), the escape character (92 is `\`) and the
+collation (255 is `utf8mb4_0900_ai_ci`). On binary collations
+(`utf8mb4_bin`, `latin1_bin` ...) the plugin uses DuckDB's own LIKE,
+which is the same there.
+
+What stays on InnoDB (with FORCED, an error with the reason): a pattern
+that is not a constant (`name LIKE city`), a pattern with more than 256
+`%` (`like_pattern_wildcards`), LIKE on binary strings (`VARBINARY`,
+`BLOB`):
+
+```sql
+SELECT COUNT(*) FROM customers WHERE name LIKE REPEAT('%', 300);
+-- ERROR 3877: ... cannot run this query: like_pattern_wildcards
+SET SESSION use_secondary_engine = ON;
+DROP TABLE customers;
+```
+
 ---
 
 ## 5. Changes: how DuckDB follows InnoDB
@@ -1321,7 +1413,7 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
   scalar, correlated), derived tables, views, CTEs, UNION / INTERSECT /
   EXCEPT, GROUP BY, HAVING, ORDER BY, LIMIT, COUNT / SUM / AVG / MIN / MAX
   (also DISTINCT), arithmetic and exact decimal division, CASE / IF /
-  IFNULL / COALESCE / NULLIF, LIKE (binary collations), EXTRACT and date
+  IFNULL / COALESCE / NULLIF, LIKE (every collation, MySQL's rules: 4.6), EXTRACT and date
   parts, DATE_ADD / DATE_SUB / INTERVAL arithmetic, DATEDIFF, TO_DAYS,
   LAST_DAY, FLOOR / CEILING / SIGN / TRUNCATE / SQRT / LN / LOG,
   GREATEST / LEAST, CONCAT / CONCAT_WS, SUBSTRING / LEFT / RIGHT, TRIM,
@@ -1348,7 +1440,8 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 - Write to DuckDB directly: all writes go to InnoDB.
 - Offload everything: window functions, UPPER / LOWER, CAST of strings,
   DATE_FORMAT week codes (%U %u %V %v %X %x), SYSDATE(),
-  LIKE and string functions on non-binary collations, functions on
+  string functions compared or grouped on non-binary collations
+  (`UPPER(name) = ...`, `GROUP BY SUBSTRING(name, 1, 3)`), functions on
   TIMESTAMP columns under a time zone with daylight saving, a grouped string in a join whose groups mix 'a' and
   'a ' (or 'A' and 'a'), GROUP_CONCAT, JSON
   functions, recursive CTEs, LATERAL. They run on InnoDB.

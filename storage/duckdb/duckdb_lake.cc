@@ -37,6 +37,7 @@
 #include "storage/duckdb/duckdb_applier.h"
 #include "storage/duckdb/duckdb_executor.h"
 #include "storage/duckdb/duckdb_log.h"
+#include "storage/duckdb/duckdb_mysql_functions.h"
 #include "storage/duckdb/duckdb_types.h"  // quote_ident
 #include "storage/duckdb/duckdb_registry.h"
 #include "storage/duckdb/duckdb_history_requests.h"
@@ -402,6 +403,11 @@ bool Lake::open_duckdb(const std::string &lake, const std::string &tmp,
   }
   if (duckdb_connect(m_db, &m_admin) == DuckDBError) {
     *err = "cannot connect to DuckDB";
+    close_duckdb();
+    return true;
+  }
+  // MySQL's collation code for the offload (DWL#9), for every connection.
+  if (register_mysql_functions(m_admin, err)) {
     close_duckdb();
     return true;
   }

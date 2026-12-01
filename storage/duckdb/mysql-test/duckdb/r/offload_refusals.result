@@ -94,10 +94,8 @@ Got one of the listed errors
 SET SESSION use_secondary_engine = FORCED;
 SELECT d.grp, d.grp IN (SELECT name FROM dim) FROM dim d ORDER BY 1;
 Got one of the listed errors
+# LIKE on a _ci column: offloaded since DWL#9 2a (mysql_like())
 # SELECT COUNT(*) FROM cw WHERE c LIKE 'a%'
-SET SESSION use_secondary_engine = FORCED;
-SELECT COUNT(*) FROM cw WHERE c LIKE 'a%';
-Got one of the listed errors
 # SELECT DISTINCT c FROM cw ORDER BY c
 SET SESSION use_secondary_engine = FORCED;
 SELECT DISTINCT c FROM cw ORDER BY c;

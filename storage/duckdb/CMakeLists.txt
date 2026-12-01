@@ -42,6 +42,7 @@ MYSQL_ADD_PLUGIN(duckdb
   duckdb_json.cc
   duckdb_lake.cc
   duckdb_load.cc
+  duckdb_mysql_functions.cc
   duckdb_offload.cc
   duckdb_offload_blocks.cc
   duckdb_offload_functions.cc

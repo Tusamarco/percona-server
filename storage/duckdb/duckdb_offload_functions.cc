@@ -16,6 +16,7 @@
 // Query offload, functions: comparisons, arithmetic, temporal and DATE_FORMAT
 // helpers, aggregates, Generator::function and Generator::cast.
 
+#include "storage/duckdb/duckdb_mysql_functions.h"  // kMaxLikeWildcards
 #include "storage/duckdb/duckdb_offload_internal.h"
 
 #include <cstdio>
@@ -926,39 +927,80 @@ bool Generator::function(Item_func *fn, std::string *out) {
       if (!is_string(a) || is_constant(a)) return refuse("like_argument");
       if (a->collation.collation == &my_charset_bin)
         return refuse("like_on_binary_string");
-      // LIKE compares characters, not weights, and never pads ('a ' LIKE
-      // 'a' is false also under PAD SPACE). Under a binary collation of any
-      // character set (latin1_bin, utf8mb4_bin, gbk_bin ...) a character
-      // matches only itself, and the copy holds each value converted to
-      // UTF-8 character by character: DuckDB's LIKE on it is MySQL's. The
-      // collation is the LIKE's own (a COLLATE clause can change it).
-      const CHARSET_INFO *like_cs = fn->compare_collation();
-      if (like_cs == nullptr) like_cs = a->collation.collation;
-      const bool binary_like = (like_cs->state & MY_CS_BINSORT) != 0;
-      if (!binary_like && str_mode(a) != StrMode::RAW &&
-          str_mode(a) != StrMode::PAD)
-        return refuse_collation(a);
       if (!is_constant(args[1]) || !is_string(args[1]->real_item()))
         return refuse("like_pattern_not_constant");
-      // Trailing spaces are significant in LIKE, PAD SPACE or not.
-      std::string s, p;
-      if (expr(a, &s) || literal(args[1]->real_item(), &p)) return true;
       // The escape character MySQL uses: the ESCAPE clause, else '\\'
       // (none under NO_BACKSLASH_ESCAPES), Item_func_like::eval_escape_clause.
-      // DuckDB's LIKE has no default escape: we always name it.
       auto *like = down_cast<Item_func_like *>(fn);
       if (n > 2 && !is_constant(args[2]))
         return refuse("like_escape_not_constant");
       if (!like->escape_is_evaluated()) return refuse("like_escape");
       const int esc = like->escape();
-      std::string escape;
-      if (esc != 0) {
-        if (esc < 0 || esc > 127) return refuse("like_escape");
-        const char c = static_cast<char>(esc);
-        escape = c == '\'' ? " ESCAPE ''''" : std::string(" ESCAPE '") + c +
-                                                  "'";
+      // The LIKE's own collation (a COLLATE clause on either side can set
+      // it), not the column's.
+      const CHARSET_INFO *like_cs = fn->compare_collation();
+      if (like_cs == nullptr) like_cs = a->collation.collation;
+      std::string s;
+      // `col COLLATE x LIKE ...`: the text is the column's (COLLATE needs the
+      // same character set), and like_cs already is x.
+      Item *text = a;
+      while (text->type() == Item::FUNC_ITEM &&
+             down_cast<Item_func *>(text)->functype() ==
+                 Item_func::COLLATE_FUNC)
+        text = down_cast<Item_func *>(text)->arguments()[0]->real_item();
+      if ((like_cs->state & MY_CS_BINSORT) != 0) {
+        // LIKE compares characters, not weights, and never pads ('a ' LIKE
+        // 'a' is false also under PAD SPACE). Under a binary collation of
+        // any character set (latin1_bin, utf8mb4_bin, gbk_bin ...) a
+        // character matches only itself, and the copy holds each value
+        // converted to UTF-8 character by character: DuckDB's LIKE on it is
+        // MySQL's. DuckDB's LIKE has no default escape: we always name it.
+        std::string p;
+        if (expr(text, &s) || literal(args[1]->real_item(), &p)) return true;
+        std::string escape;
+        if (esc != 0) {
+          if (esc < 0 || esc > 127) return refuse("like_escape");
+          const char c = static_cast<char>(esc);
+          escape = c == '\'' ? " ESCAPE ''''"
+                             : std::string(" ESCAPE '") + c + "'";
+        }
+        *out = "(" + s + " LIKE " + p + escape + ")";
+        return false;
       }
-      *out = "(" + s + " LIKE " + p + escape + ")";
+      // Any other collation: MySQL compares character by character with the
+      // collation's rules (wildcmp: 'a' LIKE 'á' under _ai_, but 'ß' LIKE
+      // 'ss' false although 'ß' = 'ss'), which no DuckDB LIKE reproduces.
+      // mysql_like() runs MySQL's own wildcmp in DuckDB (DWL#9 item 2), on
+      // the pattern converted to the collation's character set as MySQL
+      // does (Item_func_like::val_int(), eval_string_arg()).
+      if ((m_thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH) != 0 &&
+          is_char_column(a))
+        return refuse("like_padded_char");
+      Item *pi = args[1]->real_item();
+      String buf;
+      const String *pv = pi->val_str(&buf);
+      if (pv == nullptr || pi->null_value) {
+        *out = "NULL";
+        return false;
+      }
+      String conv;
+      uint errors = 0;
+      if (conv.copy(pv->ptr(), pv->length(), pv->charset(), like_cs,
+                    &errors) ||
+          errors != 0)
+        return refuse("like_pattern_charset");
+      // wildcmp recurses once per '%': we bound the depth, as no stack check
+      // runs outside MySQL's threads (kMaxLikeWildcards).
+      size_t wildcards = 0;
+      for (size_t i = 0; i < conv.length(); i++)
+        if (conv.ptr()[i] == '%') wildcards++;
+      if (wildcards > kMaxLikeWildcards)
+        return refuse("like_pattern_wildcards");
+      if (expr(text, &s)) return true;
+      *out = "mysql_like(" + s + ", " +
+             blob_literal(std::string(conv.ptr(), conv.length())) + ", " +
+             std::to_string(esc) + ", " + std::to_string(like_cs->number) +
+             ")";
       return false;
     }
     case Item_func::PLUS_FUNC: return arith("+");

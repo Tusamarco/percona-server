@@ -1,0 +1,22 @@
+DWL#9 step 2a, LIKE under utf8mb4_0900_ai_ci: InnoDB (OFF) against DuckDB (FORCED, mysql_like()).
+2026-12-01, release build (RelWithDebInfo) of duckdb-beta-dwl9, throwaway instance on tmpfs, 8 cores,
+innodb_buffer_pool_size=2G, data directory on tmpfs (no disk I/O on either side), duckdb_threads=6, duckdb_memory_limit=3G.
+Data: project_duckdb/perf/like_ci_setup.sql (10,000,000 rows in lk; 200 rows of 24 'a' in pa).
+Best of 3 runs, wall clock through the mysql client. Results identical on both sides.
+
+contains '%strasse%'               OFF    result=1000000      best=  3.513 s
+contains '%strasse%'               FORCED result=1000000      best=  0.582 s
+prefix 'straße%'                  OFF    result=1000000      best=  2.141 s
+prefix 'straße%'                  FORCED result=1000000      best=  0.178 s
+two '%muller%sud%'                 OFF    result=500000       best=  3.317 s
+two '%muller%sud%'                 FORCED result=500000       best=  0.494 s
+one char 'caf_ %'                  OFF    result=2000000      best=  2.016 s
+one char 'caf_ %'                  FORCED result=2000000      best=  0.177 s
+group by, 'İ%'                    OFF    result=0	9000000 1	1000000  best=  3.871 s
+group by, 'İ%'                    FORCED result=0	9000000 1	1000000  best=  0.191 s
+backtracking k=8 (200 rows)        OFF    result=0            best=  0.008 s
+backtracking k=8 (200 rows)        FORCED result=0            best=  0.010 s
+backtracking k=16 (200 rows)       OFF    result=0            best=  0.008 s
+backtracking k=16 (200 rows)       FORCED result=0            best=  0.011 s
+backtracking k=32 (200 rows)       OFF    result=0            best=  0.011 s
+backtracking k=32 (200 rows)       FORCED result=0            best=  0.014 s

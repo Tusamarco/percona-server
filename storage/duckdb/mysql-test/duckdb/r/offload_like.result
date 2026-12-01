@@ -23,9 +23,7 @@ SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES');
 # SELECT id FROM lt WHERE v LIKE 'a\b' ORDER BY id
 # SELECT id FROM lt WHERE v LIKE 'a\%' ORDER BY id
 SET SESSION sql_mode = @old_mode;
-# Refused
+# A non-binary collation through COLLATE: mysql_like() since DWL#9 2a
+# (refused before; offload_like_ci tests the non-binary collations)
 # SELECT id FROM lt WHERE v LIKE _latin1'ABC' COLLATE latin1_general_ci ORDER BY id
-SET SESSION use_secondary_engine = FORCED;
-SELECT id FROM lt WHERE v LIKE _latin1'ABC' COLLATE latin1_general_ci ORDER BY id;
-Got one of the listed errors
 DROP TABLE lt;

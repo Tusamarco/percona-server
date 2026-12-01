@@ -54,7 +54,8 @@ default 15-minute limit: add `--testcase-timeout=45`.
 | `offload_6a`, `offload_6b`, `offload_6c1`, `offload_6c2`, `offload_6c3`, `offload_division`, `offload_weights` | the query lists `project_duckdb/offload_queries/duckdb_offload_*_queries.sql`, InnoDB vs DuckDB |
 | `offload_time` | TIME: constants in every form, negative and > 24 h values, fractions, refusals (37) |
 | `offload_enum` | ENUM and SET: value and index contexts, invalid value, history copy across a definition change, refusals (38) |
-| `offload_like` | LIKE on binary collations (latin1_bin, utf8mb4_bin): trailing spaces, case, accents, escapes, NO_BACKSLASH_ESCAPES; LIKE on _ci refused (40) |
+| `offload_like` | LIKE on binary collations (latin1_bin, utf8mb4_bin): trailing spaces, case, accents, escapes, NO_BACKSLASH_ESCAPES; a non-binary collation through COLLATE (since DWL-09 2a) (40) |
+| `offload_like_ci` | DWL-09 2a: LIKE under non-binary collations through `mysql_like()` (MySQL's wildcmp in DuckDB), 40 queries against InnoDB: accents and case, ß (one character for LIKE), Turkish i, emoji, Å / AA, trailing spaces and tabs, latin1 and cp1251, CHAR, ESCAPE (non-ASCII too), NOT LIKE, NULL, COLLATE on either side, expressions; more than 256 `%` refused (2026-12-01) |
 | `offload_grouped_char` | grouped CHAR under binary collations shown in a join (exact); VARCHAR and _ci refused; PAD_CHAR_TO_FULL_LENGTH refused (41) |
 | `offload_functions` | functions reviewed against DuckDB: date, number and string functions with edge values; the refused ones (42) |
 | `offload_yb` | YEAR and BIT: load, applier, results (YEAR columns zero-filled, BIT as bytes), unsigned arithmetic, refusals (36) |

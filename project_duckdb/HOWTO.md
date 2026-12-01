@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-51 tests (about 1.5 hours with a debug build); see
+52 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -398,7 +398,7 @@ How string comparisons follow the MySQL collation in DuckDB:
 | binary strings (`BINARY`, `VARBINARY`, `BLOB`), NO PAD binary (`utf8mb4_0900_bin`) | the bytes | Exact. |
 | PAD SPACE binary (`utf8mb4_bin`, `utf8mb3_bin`) | CHAR columns: the value itself (stored without trailing spaces, since 2026-11-26); VARCHAR and expressions: the value without trailing spaces (`rtrim`); a padded key to sort | `'a' = 'a '` as MySQL. |
 | `latin1_bin`, `ascii_bin` | the hidden weight column; for expressions (no weight column) the value, as the bytes and their order match | Exact. |
-| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text. Not supported on such columns: LIKE and most string functions (refused); an expression has no weight column, so comparing or grouping it is refused. |
+| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text; LIKE through MySQL's own LIKE code run in DuckDB (DWL-09 2a). Not supported on such columns: most string functions (refused); an expression has no weight column, so comparing or grouping it is refused. |
 
 A value shown from a group (`GROUP BY name` under `_ci`) can be any of the
 values the collation calls equal (`'José'`, `'jose'`): MySQL shows the
@@ -656,8 +656,10 @@ otherwise it runs on InnoDB:
   aggregate; A table without a copy anywhere in the query:
   InnoDB (with FORCED the server's error 3889);
 - it uses only: columns, literals, `= <> < <= > >=`, BETWEEN, IN (list),
-  LIKE (with ESCAPE; on binary collations of any character set, `\` as
-  default escape as in MySQL), IS [NOT] NULL, AND, OR, NOT; `+ - *`, `/` on DOUBLE
+  LIKE (with ESCAPE, `\` as default escape as in MySQL; on every collation:
+  binary ones by DuckDB's LIKE, the others, `_ci` included, by MySQL's own
+  LIKE code run inside DuckDB, since DWL-09 step 2a; patterns with more
+  than 256 `%` stay on InnoDB), IS [NOT] NULL, AND, OR, NOT; `+ - *`, `/` on DOUBLE
   values and exact division of integers and decimals (as MySQL, with
   div_precision_increment), DIV, MOD, ABS, ROUND (not of DOUBLE); CASE, IF,
   IFNULL, COALESCE,
@@ -681,8 +683,10 @@ otherwise it runs on InnoDB:
 - string comparisons, joins, GROUP BY, ORDER BY, COUNT(DISTINCT) and
   MIN/MAX follow the column's collation for every collation (`_bin`
   directly, `_ci`, `_as_cs`, `general_ci`, latin1 ... through the weight
-  columns of the copy). Not offloaded on non-`_bin` strings: LIKE, SELECT
-  DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries, functions
+  columns of the copy). LIKE follows the collation too (MySQL compares
+  character by character: under `utf8mb4_0900_ai_ci` `'a' LIKE 'á'` is
+  true, `'ß' LIKE 'ss'` false although `'ß' = 'ss'`). Not offloaded on
+  non-`_bin` strings: SELECT DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries, functions
   over them in comparisons or GROUP BY (UPPER(c) = ...). A grouped string
   column shown in a join (`_ci` or PAD SPACE) is offloaded when each group
   of the result holds a single stored value (checked in the query, the
@@ -753,6 +757,59 @@ parameters and variables, and with user variables (`@x`) run in DuckDB:
 their current value is used as a constant at every execution (since
 2026-11-23). A query that assigns a user variable (`SELECT @x := col ...`)
 runs on InnoDB.
+
+### LIKE on any collation (since DWL-09 step 2a, 2026-12-01)
+
+LIKE and NOT LIKE run in DuckDB under every collation with exactly
+MySQL's result (TUTORIAL.md section 4.6 walks through an example):
+
+- **Binary collations** (`utf8mb4_bin`, `utf8mb4_0900_bin`, `latin1_bin`,
+  `ascii_bin` ...): DuckDB's own LIKE, which matches character for
+  character there as MySQL does.
+- **Every other collation** (`utf8mb4_0900_ai_ci`, `_as_cs`,
+  `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci`,
+  `cp1251_general_ci` ...): the plugin registers a function in DuckDB,
+  `mysql_like()`, that calls the collation's own LIKE code (the
+  `wildcmp` of MySQL's character set library) on each value. The rules
+  are therefore MySQL's, including the ones that surprise:
+  - LIKE compares **character by character**: under
+    `utf8mb4_0900_ai_ci` `'a' LIKE 'á'` and `'A' LIKE 'a'` are true, but
+    `'ß' LIKE 'ss'` is false although `'ß' = 'ss'` is true (`ß` is one
+    character, `ss` two; `'ß' LIKE '_'` is true);
+  - trailing spaces count: `'a ' LIKE 'a'` is false, also under PAD SPACE
+    collations where `'a ' = 'a'`;
+  - the escape is `\` (none under `NO_BACKSLASH_ESCAPES`), or the ESCAPE
+    character, which may be any character (`ESCAPE 'é'`);
+  - the LIKE's collation decides, not the column's: `name LIKE 'José%'
+    COLLATE utf8mb4_0900_as_cs` is accent- and case-sensitive on a `_ci`
+    column, and `bin_col LIKE 'jose%' COLLATE utf8mb4_0900_ai_ci` is
+    case-insensitive on a binary column.
+
+Check what DuckDB runs: `EXPLAIN FORMAT=TREE` (with FORCED, or a query
+that goes to DuckDB), then `SHOW WARNINGS`. The note `DuckDB SQL` shows
+`mysql_like(<column>, '<pattern bytes>'::BLOB, <escape>, <collation>)`:
+the pattern in the collation's character set, the escape as a number (92
+is `\`), the collation number (`SELECT COLLATION_NAME FROM
+information_schema.COLLATIONS WHERE ID = 255` gives
+`utf8mb4_0900_ai_ci`).
+
+Stays on InnoDB (with FORCED, an error with the reason):
+
+| Reason | When |
+|---|---|
+| `like_pattern_not_constant` | the pattern is a column or an expression of the row (`name LIKE city`) |
+| `like_pattern_wildcards` | the pattern has more than 256 `%`: MySQL's LIKE recurses once per `%`, and its stack check does not run in DuckDB's threads, so the depth is bounded |
+| `like_on_binary_string` | the value is a binary string (`VARBINARY`, `BLOB`) |
+| `like_padded_char` | a CHAR column while `sql_mode` has `PAD_CHAR_TO_FULL_LENGTH` (deprecated) |
+| `like_pattern_charset` | the pattern has characters the collation's character set cannot hold |
+| `like_argument` | LIKE on a constant or on a value that is not a string |
+
+Cost: the function is called once per row and DuckDB cannot use it to
+skip data, but it runs on DuckDB's threads over columnar data. Measured
+on 10 million rows under `utf8mb4_0900_ai_ci` (release build,
+`perf/results-2026-12-01-like-ci.txt`): 0.18 to 0.58 s in DuckDB against
+2.0 to 3.9 s on InnoDB, results identical. Other conditions of the same
+WHERE still prune data as usual.
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -841,7 +898,7 @@ They are offloaded with MySQL's results; what is not translated is refused
 | YEAR | comparisons (constants as MySQL reads them: `y = 5` is 2005, `y = '0'` 2000, `y = 0` 0000), GROUP BY, ORDER BY, MIN/MAX, `y + 1`; a YEAR column is shown `0000`, an expression such as `MAX(y)` as `0`, as MySQL does | `y - 1900` (MySQL raises error 1690 for 0000), string contexts (`LIKE`, `IF(..., y, 'x')`), a YEAR column of a UNION |
 | BIT | comparisons with numbers and `b'..'` / `0x..` literals, `b + 0`, MIN/MAX (sent as bytes), GROUP BY, ORDER BY | `b64 + 1` (may pass 2^64-1), `b + 0.5`, `HEX(b)`, `BIN(b)`, string contexts |
 | TIME | comparisons with TIME columns and constants (`'12:30:45'`, `123045`, `'1 02:00:00'`, `12.5` converted to TIME as MySQL does), BETWEEN, IN, GROUP BY, ORDER BY, MIN/MAX, COUNT(DISTINCT); negative values and more than 24 hours | SUM/AVG and `t + 0` (MySQL uses the number HHMMSS), comparison with DATETIME, `HOUR()` and other functions, TIME expressions in the result (`IFNULL(t, ...)`) |
-| ENUM, SET | string comparisons with the column collation (`e = 'MEDIUM'` on `_ci`), IN, BETWEEN, LIKE (binary collations), MIN/MAX (by string, as MySQL), GROUP BY, COUNT(DISTINCT); `ORDER BY e` sorts by the element position, `e = 2`, `e + 0`, `s * 2` use the index / bitmask | SUM, `FIND_IN_SET`, `CONCAT`, ORDER BY an ENUM of a materialized derived table, the existing collation rules (LIKE on `_ci`, DISTINCT on PAD SPACE) |
+| ENUM, SET | string comparisons with the column collation (`e = 'MEDIUM'` on `_ci`), IN, BETWEEN, LIKE (every collation), MIN/MAX (by string, as MySQL), GROUP BY, COUNT(DISTINCT); `ORDER BY e` sorts by the element position, `e = 2`, `e + 0`, `s * 2` use the index / bitmask | SUM, `FIND_IN_SET`, `CONCAT`, ORDER BY an ENUM of a materialized derived table, the existing collation rules (DISTINCT on `_ci` and PAD SPACE) |
 
 Unsigned arithmetic (`+`, `*`) is offloaded only when it cannot leave
 0..2^64-1 (unsigned columns and non-negative constants whose largest values
@@ -1527,7 +1584,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 51 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 52 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).
