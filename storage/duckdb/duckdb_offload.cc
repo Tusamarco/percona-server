@@ -942,7 +942,7 @@ bool optimize(THD *thd, LEX *lex) {
   const char *const kAmbiguousReason =
       "grouped_string_value_in_join: a group holds values that are equal "
       "under the collation but stored differently ('a' and 'a ', or 'A' and "
-      "'a'); InnoDB shows one of them by its join order";
+      "'a'); InnoDB shows the first one it meets, which depends on its plan";
   // From here DuckDB may run the statement (first run, first chunk): the
   // session shows it (stage/duckdb/running query in DuckDB).
   // At most duckdb_max_concurrent_queries statements compute in DuckDB at

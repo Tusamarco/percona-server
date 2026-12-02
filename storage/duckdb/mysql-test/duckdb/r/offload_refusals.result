@@ -1,7 +1,6 @@
+# GROUP BY a string expression under the connection's _ci collation:
+# offloaded since DWL#9 2b (mysql_weight())
 # SELECT CASE WHEN qty < 0 THEN 'neg' ELSE 'pos' END AS k, COUNT(*) FROM p6 GROUP BY k ORDER BY k
-SET SESSION use_secondary_engine = FORCED;
-SELECT CASE WHEN qty < 0 THEN 'neg' ELSE 'pos' END AS k, COUNT(*) FROM p6 GROUP BY k ORDER BY k;
-Got one of the listed errors
 # SELECT HEX(b4), COUNT(*) FROM p6 GROUP BY b4 ORDER BY b4
 SET SESSION use_secondary_engine = FORCED;
 SELECT HEX(b4), COUNT(*) FROM p6 GROUP BY b4 ORDER BY b4;
@@ -82,14 +81,10 @@ Got one of the listed errors
 SET SESSION use_secondary_engine = FORCED;
 SELECT d.grp, (d.grp, d.region) IN (SELECT grp, region FROM dim WHERE grp < 3) FROM dim d ORDER BY 1;
 Got one of the listed errors
+# IN (subquery) with both sides under one PAD SPACE collation: since DWL#9 2b
 # SELECT d.grp, d.label IN (SELECT b4 FROM p6 WHERE id < 20) FROM dim d ORDER BY 1
-SET SESSION use_secondary_engine = FORCED;
-SELECT d.grp, d.label IN (SELECT b4 FROM p6 WHERE id < 20) FROM dim d ORDER BY 1;
-Got one of the listed errors
+# IN (subquery) with both sides under one _ci collation: since DWL#9 2b
 # SELECT d.grp, d.ci IN (SELECT ci FROM p6 WHERE id < 20) FROM dim d ORDER BY 1
-SET SESSION use_secondary_engine = FORCED;
-SELECT d.grp, d.ci IN (SELECT ci FROM p6 WHERE id < 20) FROM dim d ORDER BY 1;
-Got one of the listed errors
 # SELECT d.grp, d.grp IN (SELECT name FROM dim) FROM dim d ORDER BY 1
 SET SESSION use_secondary_engine = FORCED;
 SELECT d.grp, d.grp IN (SELECT name FROM dim) FROM dim d ORDER BY 1;

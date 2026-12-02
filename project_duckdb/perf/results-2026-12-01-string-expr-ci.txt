@@ -1,0 +1,19 @@
+DWL#9 step 2b, string expressions under utf8mb4_0900_ai_ci: InnoDB (OFF) against DuckDB (FORCED, mysql_weight()).
+2026-12-01, release build (RelWithDebInfo) of duckdb-beta-dwl9, throwaway instance on tmpfs, 8 cores,
+innodb_buffer_pool_size=2G, data directory on tmpfs (no disk I/O on either side), duckdb_threads=6, duckdb_memory_limit=3G.
+Data: project_duckdb/perf/like_ci_setup.sql (10,000,000 rows in lk). Script: string_expr_ci_run.sh.
+Best of 3 runs, wall clock through the mysql client. Results identical on both sides.
+The last line is a baseline: a column compared through its stored weight column (no mysql_weight()).
+
+compare LEFT(name, 6) = 'STRASS'   OFF    result=1000000      best=  2.344 s
+compare LEFT(name, 6) = 'STRASS'   FORCED result=1000000      best=  0.442 s
+IN (LEFT(name, 4))                 OFF    result=3000000      best=  2.761 s
+IN (LEFT(name, 4))                 FORCED result=3000000      best=  0.674 s
+GROUP BY LEFT(name, 3), counts     OFF    result=1000000 1000000 1000000 1000000 2000000 2000000 2000000  best=  5.492 s
+GROUP BY LEFT(name, 3), counts     FORCED result=1000000 1000000 1000000 1000000 2000000 2000000 2000000  best=  0.426 s
+ORDER BY SUBSTRING LIMIT 5         OFF    result=19946 219406 418866 618326 817786  best=  3.464 s
+ORDER BY SUBSTRING LIMIT 5         FORCED result=19946 219406 418866 618326 817786  best=  0.559 s
+MIN / MAX of SUBSTRING             OFF    result=Ångstr	Straße  best=  3.399 s
+MIN / MAX of SUBSTRING             FORCED result=Ångstr	Straße  best=  0.684 s
+baseline: column = (stored weight) OFF    result=50           best=  2.191 s
+baseline: column = (stored weight) FORCED result=50           best=  0.085 s

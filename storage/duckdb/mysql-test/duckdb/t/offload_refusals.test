@@ -20,8 +20,10 @@
 --source ../include/tables_6c.inc
 --source ../include/tables_cw.inc
 
+--echo # GROUP BY a string expression under the connection's _ci collation:
+--echo # offloaded since DWL#9 2b (mysql_weight())
 --let $query= SELECT CASE WHEN qty < 0 THEN 'neg' ELSE 'pos' END AS k, COUNT(*) FROM p6 GROUP BY k ORDER BY k
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 --let $query= SELECT HEX(b4), COUNT(*) FROM p6 GROUP BY b4 ORDER BY b4
 --source ../include/duckdb_refused.inc
 --let $query= SELECT COUNT(*) FROM p6 WHERE raw LIKE 'k_'
@@ -62,10 +64,12 @@
 --source ../include/duckdb_refused.inc
 --let $query= SELECT d.grp, (d.grp, d.region) IN (SELECT grp, region FROM dim WHERE grp < 3) FROM dim d ORDER BY 1
 --source ../include/duckdb_refused.inc
+--echo # IN (subquery) with both sides under one PAD SPACE collation: since DWL#9 2b
 --let $query= SELECT d.grp, d.label IN (SELECT b4 FROM p6 WHERE id < 20) FROM dim d ORDER BY 1
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
+--echo # IN (subquery) with both sides under one _ci collation: since DWL#9 2b
 --let $query= SELECT d.grp, d.ci IN (SELECT ci FROM p6 WHERE id < 20) FROM dim d ORDER BY 1
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 --let $query= SELECT d.grp, d.grp IN (SELECT name FROM dim) FROM dim d ORDER BY 1
 --source ../include/duckdb_refused.inc
 --echo # LIKE on a _ci column: offloaded since DWL#9 2a (mysql_like())

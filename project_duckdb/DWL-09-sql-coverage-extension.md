@@ -1,6 +1,6 @@
 # DWL#9: SQL coverage extension
 
-Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, step 2a LIKE done 2026-12-01; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
+Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, steps 2a LIKE and 2b string expressions done 2026-12-01; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -257,6 +257,67 @@ All four agreed by Marco on 2026-12-01.
   find the next literal, which ends every level above it. The estimate of
   this note was wrong for that shape; other shapes were not searched. The
   256 limit stays, for the stack.
+
+#### Step 2b as implemented (2026-12-01)
+
+- `mysql_weight(s VARCHAR, collation INTEGER) → BLOB` (in
+  `duckdb_mysql_functions.cc`): `collation_weight_utf8()`, the function
+  the loads use for archived rows, so an expression's weight is byte for
+  byte what a weight column would hold (PAD SPACE: trailing spaces left
+  out). Registered with `mysql_like()`.
+- `Generator::weight_expr()` (`duckdb_offload_strings.cc`): a string
+  expression (not a column, not a constant) is keyed as
+  `mysql_weight(<expr>, <collation>)`. Refused
+  (`weight_expression_charset`) when the expression's character set
+  differs from the comparison's and that is not utf8mb4: a value that
+  does not convert would stop the query with an error instead of
+  sending it to InnoDB. Every caller of `string_key()` / `order_key()`
+  gains it: comparisons, IN, BETWEEN, ORDER BY, joins.
+- GROUP BY an expression under a weight collation
+  (`duckdb_offload_blocks.cc`): grouped on its weight; the value shown
+  goes through `grouped_expression()` (single spelling per group or the
+  marker refusal), as PAD SPACE expressions already did (TPC-H Q22).
+- MIN / MAX of an expression on one table: `arg_min` / `arg_max` on the
+  weight with the table's primary key as tie-break, as for a column.
+- Simple CASE on a non-RAW string operand: written as a searched CASE
+  comparing the keys under the CASE's collation (`compare_collation()`).
+- `x IN (SELECT y ...)` with x and y under the same non-RAW collation:
+  `key(x) IN (SELECT key(v) FROM (<subquery>) AS s(v))`
+  (`Generator::text_key()` keys the derived column); an IN, not an
+  EXISTS, so NULL and NOT IN behave as MySQL's. Different collations stay
+  refused (`in_subquery_collation`). Correlated subqueries work.
+- The message of `grouped_string_value_in_join` said "by its join order";
+  it also applies to grouped expressions on one table now, so it says
+  "the first one it meets, which depends on its plan" (the reason name is
+  kept for compatibility).
+- MTR: `offload_string_expr_ci` (new, 30 queries against InnoDB, on the
+  edge data under 6 collations and a table of cities: comparisons with
+  constants and columns, a join on an expression, IN, BETWEEN, ORDER BY,
+  GROUP BY counts and values, HAVING, COUNT(DISTINCT expression), MIN /
+  MAX, simple CASE, IN / NOT IN subqueries with NULL and a correlated one;
+  a group with two spellings refused).
+  Six cases other tests expected to be refused now compare with InnoDB
+  instead: `offload_refusals` (GROUP BY a CASE string under the
+  connection's `_ci` collation; IN subqueries with both sides under one
+  PAD SPACE or one `_ci` collation) and `offload_date_format` (ORDER BY
+  `DATE_FORMAT(d, '%M')` and `'%e'`, a `DATE_FORMAT` result compared with
+  a string). Found with a probe that ran every expected refusal of the
+  suite's two affected tests under FORCED and read the offload counter.
+- Cost (`perf/string_expr_ci_run.sh` on the data of `like_ci_setup.sql`,
+  `perf/results-2026-12-01-string-expr-ci.txt`; release build, 10
+  million rows, best of 3, results identical):
+
+  | Query | InnoDB | DuckDB |
+  |---|---|---|
+  | `LEFT(name, 6) = 'STRASS'` | 2.34 s | 0.44 s |
+  | `LEFT(name, 4) IN ('cafe', 'naiv')` | 2.76 s | 0.67 s |
+  | `GROUP BY LEFT(name, 3)`, counts | 5.49 s | 0.43 s |
+  | `ORDER BY SUBSTRING(name, 3), id LIMIT 5` | 3.46 s | 0.56 s |
+  | `MIN / MAX(SUBSTRING(name, 1, 6))` | 3.40 s | 0.68 s |
+  | baseline `name = '...'` (stored weight column) | 2.19 s | 0.085 s |
+
+  Computing the weight per row costs DuckDB 5 to 8 times the stored
+  weight of the baseline; it stays 4 to 13 times faster than InnoDB.
 
 ## Test Plan
 

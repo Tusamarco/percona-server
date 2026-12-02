@@ -516,8 +516,86 @@ that is not a constant (`name LIKE city`), a pattern with more than 256
 ```sql
 SELECT COUNT(*) FROM customers WHERE name LIKE REPEAT('%', 300);
 -- ERROR 3877: ... cannot run this query: like_pattern_wildcards
+```
+
+The next section uses the same table.
+
+### 4.7 Text expressions: compare, group and sort by MySQL's rules
+
+Comparing, grouping or sorting a **column** follows its collation in
+DuckDB through the column's hidden weight (section 3.3). A text
+**expression** (`LEFT(name, 4)`, `SUBSTRING(city, 2)`, `CONCAT(...)`) has
+no stored weight: the plugin computes MySQL's weight in DuckDB, with
+MySQL's own code (since DWL-09 step 2b). With the table of 4.6:
+
+```sql
+SET SESSION use_secondary_engine = FORCED;
+
+SELECT id, name FROM customers WHERE LEFT(name, 4) = 'JOSE' ORDER BY id;
+-- 1 José García, 2 jose garcia, 3 JOSE GARCÍA
+
+SELECT id, city FROM customers ORDER BY SUBSTRING(city, 2), id;
+-- 1 Málaga, 2 Malaga, 3 MÁLAGA, 6 İstanbul, 7 Istanbul, 4 Straße 5, Köln, ...
+
+SELECT id, CASE city WHEN 'malaga' THEN 'Spain' WHEN 'istanbul' THEN 'Türkiye'
+                     ELSE 'other' END AS country
+  FROM customers ORDER BY id;
+-- 1-3 Spain, 6-7 Türkiye, the others: other
+```
+
+`IN (SELECT ...)` too, when both sides have the same collation:
+
+```sql
+CREATE TABLE vip (name VARCHAR(40) PRIMARY KEY) SECONDARY_ENGINE = duckdb;
+INSERT INTO vip VALUES ('JOSE GARCIA'), ('zoe_smith');
+ALTER TABLE vip SECONDARY_LOAD;
+SELECT id, name FROM customers WHERE name IN (SELECT name FROM vip) ORDER BY id;
+-- 1 José García, 2 jose garcia, 3 JOSE GARCÍA, 9 Zoe_Smith
+```
+
+The DuckDB SQL shows the weight being computed:
+
+```sql
+EXPLAIN FORMAT=TREE SELECT id FROM customers WHERE LEFT(name, 4) = 'JOSE';
+SHOW WARNINGS;
+-- ... WHERE (mysql_weight(left(t0."name", 4), 255) = '\x1D\x4C\x1D\xDD\x1E\x71\x1C\xAA'::BLOB)
+```
+
+The constant's weight is computed once by MySQL when the query is
+planned; the expression's weight row by row in DuckDB, and they are
+compared as bytes.
+
+**Grouping shows one spelling per group.** `GROUP BY LEFT(city, 3)` puts
+`Mál`, `Mal` and `MÁL` in one group (equal under the collation). Counting
+runs in DuckDB:
+
+```sql
+SELECT COUNT(*) AS n, MIN(id) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
+-- 3 1, 2 4, 2 6, 2 8
+```
+
+Showing the grouped value is different: MySQL shows the spelling of the
+first row it meets, which depends on its plan, and DuckDB cannot know it.
+When a group holds more than one spelling the query runs on InnoDB (the
+check runs in the query itself):
+
+```sql
+SELECT LEFT(city, 3) AS c, COUNT(*) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
+-- FORCED: ERROR 3877: ... grouped_string_value_in_join: a group holds values
+--         that are equal under the collation but stored differently ...
 SET SESSION use_secondary_engine = ON;
-DROP TABLE customers;
+SELECT LEFT(city, 3) AS c, COUNT(*) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
+-- InnoDB answers: Mál 3, Str 2, İst 2, Zür 2
+```
+
+When every group has a single spelling, the value is shown from DuckDB.
+
+Not yet in DuckDB (they run on InnoDB): `SELECT DISTINCT` and UNION /
+INTERSECT / EXCEPT on such text, UPPER / LOWER, and `IN (SELECT ...)`
+mixing two collations.
+
+```sql
+DROP TABLE customers, vip;
 ```
 
 ---
@@ -1265,7 +1343,7 @@ Common reasons:
 |---|---|
 | `unsupported_function:<name>`, `unsupported_aggregate:<name>` | Not translated yet: InnoDB answers. |
 | `collation:<column> (...)` | An operation on a string whose collation DuckDB cannot reproduce exactly (e.g. LIKE on `_ci`). |
-| `grouped_string_value_in_join` | A grouped `_ci` or PAD SPACE string shown in a join, where a group of the result holds values equal under the collation but stored differently (`'a'` and `'a '`, `'A'` and `'a'`): InnoDB's value depends on its join order. Groups with one stored value are offloaded (checked in the query, 2026-11-22). |
+| `grouped_string_value_in_join` | A grouped `_ci` or PAD SPACE string shown in a join, or a grouped string expression (`GROUP BY CONCAT(name, '')`, also on one table), where a group of the result holds values equal under the collation but stored differently (`'a'` and `'a '`, `'A'` and `'a'`, `'Köln'` and `'Koln'`): InnoDB shows the first one it meets, which depends on its plan. Groups with one stored value are offloaded (checked in the query, 2026-11-22; expressions under `_ci` since DWL-09 2b). The name is kept for compatibility. |
 | `arithmetic_on_unsigned` | Unsigned arithmetic that could leave 0..2^64-1 (MySQL error 1690). |
 | `column_type_in_function:<name>` | A TIME, ENUM, SET, YEAR or BIT column inside a function the plugin does not translate for that type. |
 | `applier_behind` | The copy is not yet current for this connection's last commit (5 s wait expired). |
@@ -1440,8 +1518,8 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 - Write to DuckDB directly: all writes go to InnoDB.
 - Offload everything: window functions, UPPER / LOWER, CAST of strings,
   DATE_FORMAT week codes (%U %u %V %v %X %x), SYSDATE(),
-  string functions compared or grouped on non-binary collations
-  (`UPPER(name) = ...`, `GROUP BY SUBSTRING(name, 1, 3)`), functions on
+  SELECT DISTINCT and UNION / INTERSECT / EXCEPT on non-binary
+  collations, UPPER / LOWER, functions on
   TIMESTAMP columns under a time zone with daylight saving, a grouped string in a join whose groups mix 'a' and
   'a ' (or 'A' and 'a'), GROUP_CONCAT, JSON
   functions, recursive CTEs, LATERAL. They run on InnoDB.

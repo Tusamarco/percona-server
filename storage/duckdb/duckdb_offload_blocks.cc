@@ -1233,17 +1233,12 @@ bool Generator::block_sql(Query_block *qb, const std::vector<std::string> *names
       }
       if (g->type() != Item::FIELD_ITEM) {
         // An expression (Q22: SUBSTR(c_phone, 1, 2)) has no weight column:
-        // only PAD SPACE, grouped on rtrim() (2026-11-22).
-        // Also a binary PAD SPACE collation of latin1 / ascii (weights for
-        // columns; string_key() keys an expression on rtrim()).
+        // PAD SPACE groups on rtrim() (2026-11-22), a binary PAD SPACE
+        // collation of latin1 / ascii likewise, every other collation on
+        // MySQL's weight computed in DuckDB (mysql_weight(), DWL#9 2b).
+        // The value shown is the group's only spelling, checked in the
+        // query (grouped_expression()); otherwise InnoDB answers.
         const CHARSET_INFO *gcs = g->collation.collation;
-        const bool binary_pad = (gcs->state & MY_CS_BINSORT) != 0 &&
-                                gcs->pad_attribute != NO_PAD &&
-                                (strcmp(gcs->csname, "latin1") == 0 ||
-                                 strcmp(gcs->csname, "ascii") == 0);
-        if (str_mode(g) != StrMode::PAD && !binary_pad)
-          return refuse(std::string("group_by_expression (") +
-                        gcs->m_coll_name + ")");
         if (string_key(g, gcs, false, g->max_length, &e)) return true;
         m_block->group_pad_exprs.push_back(g);
         group += (group.empty() ? "" : ", ") + e;
@@ -1472,14 +1467,31 @@ bool Generator::subquery(Item_subselect *sub, std::string *out) {
         if (inner == nullptr) inner = item->real_item();
       if (inner == nullptr) return refuse("in_subquery_columns");
       // Compared as MySQL compares them: byte strings, same kinds.
+      const CHARSET_INFO *keyed = nullptr;
       if (is_string(left) && is_string(inner)) {
         if (str_mode(left) == StrMode::REFUSE) return refuse_collation(left);
-        if (str_mode(left) != StrMode::RAW || str_mode(inner) != StrMode::RAW)
-          return refuse("in_subquery_collation");
+        if (str_mode(left) != StrMode::RAW || str_mode(inner) != StrMode::RAW) {
+          // Both sides under one collation (DWL#9 2b): compared on the keys
+          // = uses, the subquery's values keyed in DuckDB. Mixed
+          // collations stay refused.
+          if (left->collation.collation != inner->collation.collation)
+            return refuse("in_subquery_collation");
+          keyed = left->collation.collation;
+        }
       }
       if (!comparable(left, inner)) return refuse("in_subquery_types");
       std::string l;
-      if (expr(left, &l) || subquery_sql(unit, &q)) return true;
+      if (keyed != nullptr) {
+        if (string_key(left, keyed, false, left->max_length, &l)) return true;
+      } else if (expr(left, &l)) {
+        return true;
+      }
+      if (subquery_sql(unit, &q)) return true;
+      if (keyed != nullptr) {
+        std::string v;
+        if (text_key("s.v", inner, keyed, &v)) return true;
+        q = "SELECT " + v + " FROM (" + q + ") AS s(v)";
+      }
       bool ok = true;
       *out = truth("(" + l + " IN (" + q + "))", in->value_transform, &ok);
       return ok ? false : refuse("truth_test");

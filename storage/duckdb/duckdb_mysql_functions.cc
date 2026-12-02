@@ -20,6 +20,7 @@
 
 #include "my_sys.h"  // get_charset, get_charset_by_csname
 #include "mysql/strings/m_ctype.h"
+#include "storage/duckdb/duckdb_collation.h"  // collation_weight_utf8
 
 namespace duckdb_se {
 
@@ -112,6 +113,52 @@ void like_rows(duckdb_function_info info, duckdb_data_chunk input,
   }
 }
 
+// mysql_weight(s, collation): MySQL's weight of s under the collation, the
+// bytes the copy stores in its weight columns (collation_weight_utf8(), as
+// the loads compute them), so a weighted expression compares, groups and
+// orders exactly like a weighted column.
+void weight_rows(duckdb_function_info info, duckdb_data_chunk input,
+                 duckdb_vector output) {
+  const idx_t rows = duckdb_data_chunk_get_size(input);
+  duckdb_vector vs = duckdb_data_chunk_get_vector(input, 0);
+  duckdb_vector vc = duckdb_data_chunk_get_vector(input, 1);
+  auto *s = static_cast<duckdb_string_t *>(duckdb_vector_get_data(vs));
+  auto *c = static_cast<int32_t *>(duckdb_vector_get_data(vc));
+  uint64_t *s_ok = duckdb_vector_get_validity(vs);
+  uint64_t *c_ok = duckdb_vector_get_validity(vc);
+  duckdb_vector_ensure_validity_writable(output);
+  uint64_t *out_ok = duckdb_vector_get_validity(output);
+
+  int32_t cs_id = -1;
+  const CHARSET_INFO *cs = nullptr;
+  std::string value, weight;
+  for (idx_t i = 0; i < rows; i++) {
+    if (!valid(s_ok, i) || !valid(c_ok, i)) {
+      duckdb_validity_set_row_invalid(out_ok, i);
+      continue;
+    }
+    if (c[i] != cs_id) {
+      cs_id = c[i];
+      cs = cs_id > 0 ? get_charset(static_cast<uint>(cs_id), MYF(0))
+                     : nullptr;
+      if (cs == nullptr) {
+        duckdb_scalar_function_set_error(info,
+                                         "mysql_weight: unknown collation");
+        return;
+      }
+    }
+    value.assign(duckdb_string_t_data(&s[i]), duckdb_string_t_length(s[i]));
+    if (collation_weight_utf8(cs, value, &weight)) {
+      duckdb_scalar_function_set_error(
+          info, "mysql_weight: a value has no conversion to the collation's "
+                "character set");
+      return;
+    }
+    duckdb_vector_assign_string_element_len(output, i, weight.data(),
+                                            weight.size());
+  }
+}
+
 // No exception may leave a DuckDB C function.
 void mysql_like(duckdb_function_info info, duckdb_data_chunk input,
                 duckdb_vector output) {
@@ -119,6 +166,15 @@ void mysql_like(duckdb_function_info info, duckdb_data_chunk input,
     like_rows(info, input, output);
   } catch (...) {
     duckdb_scalar_function_set_error(info, "mysql_like: out of memory");
+  }
+}
+
+void mysql_weight(duckdb_function_info info, duckdb_data_chunk input,
+                  duckdb_vector output) {
+  try {
+    weight_rows(info, input, output);
+  } catch (...) {
+    duckdb_scalar_function_set_error(info, "mysql_weight: out of memory");
   }
 }
 
@@ -138,14 +194,24 @@ bool register_mysql_functions(duckdb_connection con, std::string *err) {
   duckdb_scalar_function_add_parameter(like, integer);
   duckdb_scalar_function_set_return_type(like, boolean);
   duckdb_scalar_function_set_function(like, mysql_like);
-  const bool failed = duckdb_register_scalar_function(con, like) == DuckDBError;
+  bool failed = duckdb_register_scalar_function(con, like) == DuckDBError;
   duckdb_destroy_scalar_function(&like);
+
+  duckdb_scalar_function weight = duckdb_create_scalar_function();
+  duckdb_scalar_function_set_name(weight, "mysql_weight");
+  duckdb_scalar_function_add_parameter(weight, varchar);
+  duckdb_scalar_function_add_parameter(weight, integer);
+  duckdb_scalar_function_set_return_type(weight, blob);
+  duckdb_scalar_function_set_function(weight, mysql_weight);
+  failed = failed ||
+           duckdb_register_scalar_function(con, weight) == DuckDBError;
+  duckdb_destroy_scalar_function(&weight);
 
   duckdb_destroy_logical_type(&varchar);
   duckdb_destroy_logical_type(&blob);
   duckdb_destroy_logical_type(&integer);
   duckdb_destroy_logical_type(&boolean);
-  if (failed) *err = "cannot register the DuckDB function mysql_like";
+  if (failed) *err = "cannot register the DuckDB functions mysql_like, mysql_weight";
   return failed;
 }
 

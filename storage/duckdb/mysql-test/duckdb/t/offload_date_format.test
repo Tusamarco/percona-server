@@ -66,12 +66,15 @@ ALTER TABLE tf SECONDARY_LOAD;
 --source ../include/duckdb_refused.inc
 --let $query= SELECT id, DATE_FORMAT(d, IF(id > 2, '%Y', '%m')) FROM tf ORDER BY id
 --source ../include/duckdb_refused.inc
+--echo # Month names ordered by the collation: mysql_weight() since DWL#9 2b
 --let $query= SELECT id FROM tf ORDER BY DATE_FORMAT(d, '%M'), id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
+--echo # Variable-width text ordered by the collation: mysql_weight() since DWL#9 2b
 --let $query= SELECT id FROM tf ORDER BY DATE_FORMAT(d, '%e'), id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
+--echo # A DATE_FORMAT result compared under the collation: since DWL#9 2b
 --let $query= SELECT id FROM tf WHERE DATE_FORMAT(d, '%Y-%m') = '2024-11' ORDER BY id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 SET SESSION lc_time_names = 'de_DE';
 --let $query= SELECT id, DATE_FORMAT(d, '%Y') FROM tf ORDER BY id
 --source ../include/duckdb_refused.inc

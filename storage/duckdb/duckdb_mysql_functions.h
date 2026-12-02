@@ -22,6 +22,8 @@
       -> BOOLEAN: s LIKE pattern under the collation (its wildcmp). s is
       the copy's UTF-8 text; pattern is already in the collation's
       character set; escape is Item_func_like::escape().
+    mysql_weight(s VARCHAR, collation INTEGER) -> BLOB: MySQL's weight of s
+      under the collation, the same bytes as a weight column of the copy.
 
   Registered once when the lake opens: DuckDB keeps them in its system
   catalog, visible to every connection, not stored in the file. They run

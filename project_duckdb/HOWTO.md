@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-52 tests (about 1.5 hours with a debug build); see
+53 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -398,7 +398,7 @@ How string comparisons follow the MySQL collation in DuckDB:
 | binary strings (`BINARY`, `VARBINARY`, `BLOB`), NO PAD binary (`utf8mb4_0900_bin`) | the bytes | Exact. |
 | PAD SPACE binary (`utf8mb4_bin`, `utf8mb3_bin`) | CHAR columns: the value itself (stored without trailing spaces, since 2026-11-26); VARCHAR and expressions: the value without trailing spaces (`rtrim`); a padded key to sort | `'a' = 'a '` as MySQL. |
 | `latin1_bin`, `ascii_bin` | the hidden weight column; for expressions (no weight column) the value, as the bytes and their order match | Exact. |
-| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text; LIKE through MySQL's own LIKE code run in DuckDB (DWL-09 2a). Not supported on such columns: most string functions (refused); an expression has no weight column, so comparing or grouping it is refused. |
+| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text; LIKE through MySQL's own LIKE code run in DuckDB (DWL-09 2a); string expressions (`SUBSTRING(name, 1, 3) = ...`, `GROUP BY LEFT(name, 1)`) through MySQL's weight computed in DuckDB (2b). Not supported yet: SELECT DISTINCT and set operations on such strings, UPPER / LOWER. |
 
 A value shown from a group (`GROUP BY name` under `_ci`) can be any of the
 values the collation calls equal (`'José'`, `'jose'`): MySQL shows the
@@ -685,9 +685,13 @@ otherwise it runs on InnoDB:
   directly, `_ci`, `_as_cs`, `general_ci`, latin1 ... through the weight
   columns of the copy). LIKE follows the collation too (MySQL compares
   character by character: under `utf8mb4_0900_ai_ci` `'a' LIKE 'á'` is
-  true, `'ß' LIKE 'ss'` false although `'ß' = 'ss'`). Not offloaded on
-  non-`_bin` strings: SELECT DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries, functions
-  over them in comparisons or GROUP BY (UPPER(c) = ...). A grouped string
+  true, `'ß' LIKE 'ss'` false although `'ß' = 'ss'`). String expressions
+  (`SUBSTRING(name, 1, 3) = 'abc'`, `GROUP BY LEFT(name, 1)`, `ORDER BY
+  CONCAT(...)`, MIN / MAX, simple CASE, `name IN (SELECT ...)` with both
+  sides under the same collation) are compared by MySQL's weight computed
+  in DuckDB (DWL-09 2b). Not offloaded on non-`_bin` strings: SELECT
+  DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries mixing two
+  collations, and UPPER / LOWER (not translated). A grouped string
   column shown in a join (`_ci` or PAD SPACE) is offloaded when each group
   of the result holds a single stored value (checked in the query, the
   statement runs first); a group with `'done'` and `'done '`, or `'Done'`
@@ -810,6 +814,55 @@ on 10 million rows under `utf8mb4_0900_ai_ci` (release build,
 `perf/results-2026-12-01-like-ci.txt`): 0.18 to 0.58 s in DuckDB against
 2.0 to 3.9 s on InnoDB, results identical. Other conditions of the same
 WHERE still prune data as usual.
+
+### String expressions on any collation (since DWL-09 step 2b, 2026-12-01)
+
+A column under a non-binary collation compares, groups and sorts in
+DuckDB through its hidden weight column. A string **expression** has no
+stored weight; the plugin registers a second function in DuckDB,
+`mysql_weight()`, which computes MySQL's weight of each value with the
+collation's own code (`strnxfrm`, the same bytes a weight column holds).
+So these run in DuckDB with InnoDB's result (TUTORIAL.md section 4.7):
+
+- comparisons with constants or columns, IN (list), BETWEEN:
+  `SUBSTRING(name, 1, 3) = 'abc'`, `LEFT(a.name, 2) = b.code`;
+- ORDER BY an expression, MIN / MAX of an expression (one table: ties
+  between equal values are broken by the primary key, as InnoDB's scan
+  meets them);
+- GROUP BY an expression; the grouped value itself is shown only when
+  each group holds a single spelling, checked in the query (otherwise
+  InnoDB answers: MySQL shows the first spelling it meets, which depends
+  on its plan);
+- simple CASE (`CASE city WHEN 'malaga' THEN ...`), compared as `=`;
+- `x IN (SELECT y ...)` and NOT IN, with x and y under the same
+  collation (NULLs as MySQL).
+
+The expression itself must be one the plugin translates (SUBSTRING,
+LEFT, RIGHT, CONCAT, CONCAT_WS, TRIM, REPLACE, REVERSE, LPAD, RPAD ...;
+not UPPER / LOWER). In the DuckDB SQL (`EXPLAIN`, then `SHOW WARNINGS`)
+it appears as `mysql_weight(<expression>, <collation number>)`, compared
+with the constant's weight, which MySQL computes when the query is
+planned.
+
+Stays on InnoDB (with FORCED, an error with the reason):
+
+| Reason | When |
+|---|---|
+| `grouped_string_value_in_join` | a grouped value shown (column in a join, or expression) whose group holds several spellings equal under the collation (`'Mál'`, `'Mal'`, `'MÁL'`) |
+| `in_subquery_collation` | `x IN (SELECT y ...)` with x and y under different collations |
+| `weight_expression_charset` | an expression compared under a collation of another character set that cannot hold every character (not utf8mb4) |
+| `padded_min_max_in_join` | MIN / MAX of a `_ci` or PAD SPACE string in a join (which equal value comes first depends on the join order) |
+
+Cost: computing the weight row by row costs more than reading a stored
+weight column, but stays well ahead of InnoDB. Measured on 10 million
+rows under `utf8mb4_0900_ai_ci` (release build,
+`perf/results-2026-12-01-string-expr-ci.txt`): 0.43 to 0.68 s in DuckDB
+against 2.3 to 5.5 s on InnoDB for comparisons, IN, GROUP BY, ORDER BY
+and MIN / MAX of expressions, against 0.085 s for a plain column
+compared through its stored weight. Results identical.
+
+Still to come (DWL-09 item 2): SELECT DISTINCT and UNION / INTERSECT /
+EXCEPT on such strings (2c), INSTR / LOCATE (2d).
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -1584,7 +1637,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 52 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 53 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

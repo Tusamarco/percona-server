@@ -720,10 +720,16 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
         // broken on the primary key (negated for MAX).
         // In a join the first row met depends on the join order: refused.
         if (m_block->tables.size() > 1) return refuse("padded_min_max_in_join");
-        if (arg->type() != Item::FIELD_ITEM)
-          return refuse("padded_min_max_of_expression");
-        const auto info =
-            m_info.find(down_cast<Item_field *>(arg)->field->table);
+        // An expression (DWL#9 2b): its key is computed in DuckDB
+        // (rtrim / mysql_weight()); on one table, so the tie is broken on
+        // that table's primary key as for a column.
+        const TABLE *table =
+            arg->type() == Item::FIELD_ITEM
+                ? down_cast<Item_field *>(arg)->field->table
+                : (m_block->tables.size() == 1 ? *m_block->tables.begin()
+                                               : nullptr);
+        if (table == nullptr) return refuse("padded_min_max_of_expression");
+        const auto info = m_info.find(table);
         if (info == m_info.end() || info->second.pk_negated.empty())
           return refuse("padded_min_max_key");
         std::string key;
@@ -1074,23 +1080,41 @@ bool Generator::function(Item_func *fn, std::string *out) {
       const int els = c->get_else_expr_num();
       const unsigned pairs = (n - (first >= 0) - (els >= 0)) / 2;
       std::string text = "(CASE";
+      // A string operand under a non-binary or PAD SPACE collation: MySQL
+      // compares it with each WHEN value under the CASE's collation; the
+      // searched form compares the same keys as = does (weights,
+      // mysql_weight() for expressions, PAD SPACE keys) (DWL#9 2b).
+      std::string keyed_op;
+      const CHARSET_INFO *case_cs = nullptr;
       if (first >= 0) {
-        // Simple CASE compares the operand with each WHEN value: only
-        // numbers and RAW strings (no conversion rules to reproduce).
+        // Simple CASE compares the operand with each WHEN value: numbers and
+        // strings (no conversion rules to reproduce).
         Item *op = args[first]->real_item();
         if (op->is_temporal()) return refuse("simple_case_on_temporal");
-        if (is_string(op) && str_mode(op) != StrMode::RAW)
-          return refuse_collation(op);
         for (unsigned i = 0; i < pairs; i++)
           if (is_string(op) != is_string(args[2 * i]->real_item()))
             return refuse("simple_case_types");
-        std::string o;
-        if (expr(op, &o)) return true;
-        text += " " + o;
+        if (is_string(op) && str_mode(op) != StrMode::RAW) {
+          case_cs = c->compare_collation();
+          if (case_cs == nullptr) return refuse_collation(op);
+          if (string_key(op, case_cs, false, op->max_length, &keyed_op))
+            return true;
+        } else {
+          std::string o;
+          if (expr(op, &o)) return true;
+          text += " " + o;
+        }
       }
       for (unsigned i = 0; i < pairs; i++) {
         std::string w, t;
-        if (expr(args[2 * i], &w) || expr(args[2 * i + 1], &t)) return true;
+        if (case_cs != nullptr) {
+          Item *wi = args[2 * i]->real_item();
+          if (string_key(wi, case_cs, false, wi->max_length, &w)) return true;
+          w = keyed_op + " = " + w;
+        } else if (expr(args[2 * i], &w)) {
+          return true;
+        }
+        if (expr(args[2 * i + 1], &t)) return true;
         text += " WHEN " + w + " THEN " + t;
       }
       if (els >= 0) {

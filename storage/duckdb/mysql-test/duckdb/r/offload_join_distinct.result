@@ -35,6 +35,6 @@ Got one of the listed errors
 # SELECT o.status, COUNT(*) FROM wo o JOIN wa a ON a.order_id = o.id WHERE o.id < 6 GROUP BY o.status ORDER BY o.status
 SHOW GLOBAL STATUS LIKE 'duckdb_offload_last_refusal';
 Variable_name	Value
-duckdb_offload_last_refusal	grouped_string_value_in_join: a group holds values that are equal under the collation but stored differently ('a' and 'a ', or 'A' and 'a'); InnoDB shows one of them by its join order
+duckdb_offload_last_refusal	grouped_string_value_in_join: a group holds values that are equal under the collation but stored differently ('a' and 'a ', or 'A' and 'a'); InnoDB shows the first one it meets, which depends on its plan
 # SELECT YEAR(o.date_created_gmt) AS yr, COUNT(DISTINCT o.id) AS n FROM wo o LEFT JOIN wa a ON a.order_id = o.id AND a.address_type = 'shipping' WHERE a.id IS NULL GROUP BY yr ORDER BY yr
 DROP TABLE wo, wa, wc;

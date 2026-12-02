@@ -1,0 +1,139 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#9 item 2b (2026-12-01): string expressions under non-binary
+# collations, weighted in DuckDB by mysql_weight() (MySQL's strnxfrm, the
+# same bytes as a weight column), compared with InnoDB: comparisons with
+# constants and with columns, IN, BETWEEN, ORDER BY, GROUP BY (the value
+# shown only when its group has one spelling), MIN / MAX, HAVING, joins.
+# A difference is a bug, never a re-recorded result.
+--source ../include/have_duckdb.inc
+CREATE TABLE es (id INT PRIMARY KEY,
+  ai VARCHAR(30) COLLATE utf8mb4_0900_ai_ci, ascs VARCHAR(30) COLLATE utf8mb4_0900_as_cs,
+  gen VARCHAR(30) COLLATE utf8mb4_general_ci, tr VARCHAR(30) COLLATE utf8mb4_tr_0900_ai_ci,
+  sw VARCHAR(30) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+  cy VARCHAR(30) CHARACTER SET cp1251 COLLATE cp1251_general_ci)
+  SECONDARY_ENGINE = duckdb;
+INSERT INTO es VALUES
+ (1, 'é', 'é', 'é', 'é', 'é', 'Ёлка'),
+ (2, 'é', 'é', 'é', 'é', 'e', 'ёлка'),
+ (3, 'E', 'E', 'E', 'E', 'E', 'Елка'),
+ (4, 'straße', 'straße', 'straße', 'straße', 'straße', 'Москва'),
+ (5, 'strasse', 'strasse', 'strasse', 'strasse', 'strasse', 'москва'),
+ (6, 'İstanbul', 'İstanbul', 'İstanbul', 'İstanbul', 'Istanbul', 'МОСКВА'),
+ (7, 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'istanbul', 'x'),
+ (8, 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'Istanbul', 'x'),
+ (9, '👍', '👍', '👍', '👍', 'x', 'x'),
+ (10, '👍🏽', '👍🏽', '👍🏽', '👍🏽', 'x', 'x'),
+ (11, 'a ', 'a ', 'a ', 'a ', 'a ', 'a '),
+ (12, 'a\t', 'a\t', 'a\t', 'a\t', 'a\t', 'a\t'),
+ (13, 'a', 'a', 'a', 'a', 'a', 'a'),
+ (14, 'Å', 'Å', 'Å', 'Å', 'Å', 'x'),
+ (15, 'AA', 'AA', 'AA', 'AA', 'AA', 'x'),
+ (16, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(30) COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  country VARCHAR(30) COLLATE utf8mb4_0900_ai_ci NOT NULL) SECONDARY_ENGINE = duckdb;
+INSERT INTO city VALUES (1, 'Paris', 'France'), (2, 'Lyon', 'France'), (3, 'Nice', 'France'),
+  (4, 'Roma', 'Italia'), (5, 'Milano', 'Italia'), (6, 'Köln', 'Deutschland'),
+  (7, 'Koln', 'Deutschland'), (8, 'München', 'Deutschland');
+ALTER TABLE es SECONDARY_LOAD;
+ALTER TABLE city SECONDARY_LOAD;
+--source ../include/wait_applier.inc
+
+--echo # Comparisons of expressions with constants
+--let $query= SELECT id FROM es WHERE SUBSTRING(ai, 1, 3) = 'STR' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE CONCAT(ai, 'x') = 'EX' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE LEFT(ai, 1) IN ('i', 'Å') ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE TRIM(ai) BETWEEN 'a' AND 'b' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE LEFT(tr, 1) = 'i' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE SUBSTRING(ascs, 1, 1) = 'e' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE CONCAT(gen, '') = 'strase' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE REPLACE(ai, 'ß', 'ss') = 'STRASSE' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE CONCAT(sw, '') = 'aa' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE LEFT(cy, 1) = 'м' ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es WHERE RPAD(ai, 3, '*') = 'a**' ORDER BY id
+--source ../include/duckdb_compare.inc
+
+--echo # Expressions compared with columns
+--let $query= SELECT id FROM es WHERE CONCAT(ai, '') = ai ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT x.id, y.id FROM es x JOIN es y ON LEFT(x.ai, 1) = y.ai WHERE x.id < 10 ORDER BY 1, 2
+--source ../include/duckdb_compare.inc
+
+--echo # ORDER BY an expression (ties broken by id)
+--let $query= SELECT id FROM es ORDER BY SUBSTRING(ai, 2), id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es ORDER BY CONCAT(tr, '!'), id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM es ORDER BY REVERSE(sw), id
+--source ../include/duckdb_compare.inc
+
+--echo # GROUP BY an expression: counts, and the value when each group has one spelling
+--let $query= SELECT COUNT(*) FROM es GROUP BY LEFT(ai, 1) ORDER BY 1
+--source ../include/duckdb_compare.inc
+--let $query= SELECT LEFT(country, 3) AS c, COUNT(*) FROM city GROUP BY LEFT(country, 3) ORDER BY c
+--source ../include/duckdb_compare.inc
+--let $query= SELECT CONCAT(country, '') AS c, COUNT(*) FROM city GROUP BY CONCAT(country, '') HAVING COUNT(*) > 1 ORDER BY c
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(DISTINCT LEFT(name, 1)) FROM city
+--source ../include/duckdb_compare.inc
+
+--echo # A group with two spellings ('Köln', 'Koln'): MySQL shows the first one
+--echo # it meets; refused (FORCED: error), InnoDB answers with ON
+--let $query= SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY n
+--source ../include/duckdb_refused.inc
+
+--echo # MIN / MAX of an expression (one table: ties broken by the primary key)
+--let $query= SELECT MIN(SUBSTRING(ai, 1, 3)), MAX(SUBSTRING(ai, 1, 3)) FROM es
+--source ../include/duckdb_compare.inc
+--let $query= SELECT country, MIN(CONCAT(name, '')), MAX(LEFT(name, 2)) FROM city GROUP BY country ORDER BY country
+--source ../include/duckdb_compare.inc
+
+--echo # Simple CASE on a _ci operand (compared as =)
+--let $query= SELECT id, CASE ai WHEN 'e' THEN 'is e' WHEN 'strasse' THEN 'street' ELSE 'other' END FROM es ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, CASE LEFT(tr, 1) WHEN 'i' THEN 1 WHEN 'I' THEN 2 END FROM es ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name, CASE country WHEN 'FRANCE' THEN 'fr' WHEN 'italia' THEN 'it' END FROM city ORDER BY id
+--source ../include/duckdb_compare.inc
+
+--echo # IN (subquery) with both sides under the same _ci collation
+CREATE TABLE wanted (id INT PRIMARY KEY, name VARCHAR(30) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
+INSERT INTO wanted VALUES (1, 'PARIS'), (2, 'koln'), (3, NULL), (4, 'Roma ');
+ALTER TABLE wanted SECONDARY_LOAD;
+--source ../include/wait_applier.inc
+--let $query= SELECT id FROM city WHERE name IN (SELECT name FROM wanted) ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, name IN (SELECT name FROM wanted WHERE id < 3) FROM city ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, name NOT IN (SELECT name FROM wanted) FROM city ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM city WHERE name NOT IN (SELECT name FROM wanted WHERE name IS NOT NULL) ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM city c WHERE LEFT(c.name, 2) IN (SELECT LEFT(w.name, 2) FROM wanted w WHERE w.id <> c.id) ORDER BY id
+--source ../include/duckdb_compare.inc
+
+DROP TABLE es, city, wanted;
+--source ../include/cleanup.inc
