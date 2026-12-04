@@ -1,0 +1,44 @@
+CREATE TABLE es (id INT PRIMARY KEY,
+ai VARCHAR(30) COLLATE utf8mb4_0900_ai_ci, ascs VARCHAR(30) COLLATE utf8mb4_0900_as_cs,
+gen VARCHAR(30) COLLATE utf8mb4_general_ci, tr VARCHAR(30) COLLATE utf8mb4_tr_0900_ai_ci,
+bn VARCHAR(30) COLLATE utf8mb4_bin,
+sw VARCHAR(30) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+cy VARCHAR(30) CHARACTER SET cp1251 COLLATE cp1251_general_ci, p INT, d DECIMAL(5,2))
+SECONDARY_ENGINE = duckdb;
+INSERT INTO es VALUES
+(1, 'Café crème', 'Café crème', 'Café crème', 'Café crème', 'Café crème', 'Café crème', 'Ёлка ёж', 1, 1.5),
+(2, 'straße', 'straße', 'straße', 'straße', 'straße', 'straße', 'Москва', 3, 2.5),
+(3, 'İstanbul ist', 'İstanbul ist', 'İstanbul ist', 'İstanbul ist', 'İstanbul ist', 'Istanbul ist', 'МОСКВА', 0, 0),
+(4, 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'ıstanbul', 'Istanbul', 'x', -1, 1),
+(5, '👍 ok 👍🏽', '👍 ok 👍🏽', '👍 ok 👍🏽', '👍 ok 👍🏽', '👍 ok 👍🏽', 'x', 'x', 5, 1),
+(6, 'AAÅå', 'AAÅå', 'AAÅå', 'AAÅå', 'AAÅå', 'AAÅå', 'x', 2, 1),
+(7, '', '', '', '', '', '', '', 1, 1),
+(8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+ALTER TABLE es SECONDARY_LOAD;
+# INSTR, LOCATE, POSITION under each collation
+# SELECT id, INSTR(ai, 'E'), LOCATE('CREME', ai), POSITION('é' IN ai) FROM es ORDER BY id
+# SELECT id, INSTR(ascs, 'e'), INSTR(ascs, 'é'), LOCATE('crème', ascs) FROM es ORDER BY id
+# SELECT id, INSTR(gen, 'SS'), INSTR(gen, 'ß'), LOCATE('e', gen) FROM es ORDER BY id
+# SELECT id, INSTR(ai, 'ss'), INSTR(ai, 'ß'), INSTR(ai, 'a') FROM es ORDER BY id
+# SELECT id, INSTR(tr, 'i'), INSTR(tr, 'I'), LOCATE('İ', tr), INSTR(ai, 'i') FROM es ORDER BY id
+# SELECT id, INSTR(ai, '👍'), LOCATE('ok', ai), INSTR(ai, 'å'), INSTR(ai, 'AA') FROM es ORDER BY id
+# SELECT id, INSTR(sw, 'å'), INSTR(sw, 'AA'), LOCATE('e', sw) FROM es ORDER BY id
+# SELECT id, INSTR(cy, 'ё'), LOCATE('ква', cy), LOCATE('ж', cy) FROM es ORDER BY id
+# LOCATE with a start position
+# SELECT id, LOCATE('a', ai, 2), LOCATE('a', ai, p), LOCATE('', ai, 3), LOCATE('', ai, 0) FROM es ORDER BY id
+# SELECT id, LOCATE('ist', ai, 2), LOCATE('ist', ai, 100), LOCATE('ist', ai, -5), LOCATE('ist', ai, NULL) FROM es ORDER BY id
+# SELECT id, LOCATE('e', ascs, 4), LOCATE('ok', ai, 3), LOCATE('å', ai, 3) FROM es ORDER BY id
+# A column as needle, COLLATE, binary collation, NULL
+# SELECT a.id, b.id, LOCATE(b.ai, a.ai) FROM es a, es b WHERE a.id IN (1, 6) AND b.id IN (6, 7, 8) ORDER BY 1, 2
+# SELECT id, LOCATE('E' COLLATE utf8mb4_0900_as_cs, ai), INSTR(ai, 'é' COLLATE utf8mb4_0900_as_ci) FROM es ORDER BY id
+# SELECT id, INSTR(bn, 'e'), INSTR(bn, 'É'), LOCATE('e', bn, 3), INSTR(ai, NULL) FROM es ORDER BY id
+# In WHERE, ORDER BY, GROUP BY
+# SELECT id FROM es WHERE INSTR(ai, 'IST') > 0 ORDER BY id
+# SELECT id FROM es ORDER BY LOCATE('a', ai), id
+# SELECT INSTR(ai, 'a') AS pos, COUNT(*) FROM es GROUP BY INSTR(ai, 'a') ORDER BY pos
+# Refused: a start position that is not an integer (MySQL rounds it)
+# SELECT id, LOCATE('a', ai, d) FROM es ORDER BY id
+SET SESSION use_secondary_engine = FORCED;
+SELECT id, LOCATE('a', ai, d) FROM es ORDER BY id;
+Got one of the listed errors
+DROP TABLE es;

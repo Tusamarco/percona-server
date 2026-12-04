@@ -24,6 +24,9 @@
       character set; escape is Item_func_like::escape().
     mysql_weight(s VARCHAR, collation INTEGER) -> BLOB: MySQL's weight of s
       under the collation, the same bytes as a weight column of the copy.
+    mysql_locate(haystack VARCHAR, needle VARCHAR, start BIGINT,
+      collation INTEGER) -> BIGINT: MySQL's LOCATE / INSTR / POSITION under
+      the collation (its strstr), from the start position.
 
   Registered once when the lake opens: DuckDB keeps them in its system
   catalog, visible to every connection, not stored in the file. They run

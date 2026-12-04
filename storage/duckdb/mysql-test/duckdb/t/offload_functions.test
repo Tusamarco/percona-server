@@ -92,8 +92,9 @@ SET NAMES utf8mb4;
 --source ../include/duckdb_refused.inc
 --let $query= SELECT id, LENGTH(sl) FROM fx ORDER BY id
 --source ../include/duckdb_refused.inc
+--echo # INSTR under a non-binary collation: mysql_locate() since DWL#9 2d
 --let $query= SELECT id, INSTR(sc, 'h') FROM fx ORDER BY id
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 --let $query= SELECT id, TRIM(BOTH 'xy' FROM s) FROM fx ORDER BY id
 --source ../include/duckdb_refused.inc
 --let $query= SELECT id, EXP(n), POW(n, 2) FROM fx ORDER BY id

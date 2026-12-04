@@ -178,6 +178,110 @@ void mysql_weight(duckdb_function_info info, duckdb_data_chunk input,
   }
 }
 
+// A value of the copy (UTF-8) in the collation's character set: the bytes
+// as they are for utf8mb4 / utf8mb3 / ascii, converted otherwise (into
+// *buf). true when a character has no conversion.
+bool native_text(const CHARSET_INFO *cs, const char *s, size_t len,
+                 std::string *buf, const char **out, size_t *out_len) {
+  if (utf8_bytes(cs)) {
+    *out = s;
+    *out_len = len;
+    return false;
+  }
+  static const CHARSET_INFO *utf8 =
+      get_charset_by_csname("utf8mb4", MY_CS_PRIMARY, MYF(0));
+  if (utf8 == nullptr) return true;
+  buf->resize(len * cs->mbmaxlen + 1);
+  uint errors = 0;
+  *out_len = my_convert(buf->data(), buf->size(), cs, s, len, utf8, &errors);
+  *out = buf->data();
+  return errors != 0;
+}
+
+// mysql_locate(haystack, needle, start, collation): MySQL's LOCATE /
+// INSTR / POSITION (Item_func_locate::val_int()): the character position
+// of the needle in the haystack under the collation (its strstr), from the
+// start position (1 when the function has no third argument), 0 when not
+// found or when start is out of range.
+void locate_rows(duckdb_function_info info, duckdb_data_chunk input,
+                 duckdb_vector output) {
+  const idx_t rows = duckdb_data_chunk_get_size(input);
+  duckdb_vector vh = duckdb_data_chunk_get_vector(input, 0);
+  duckdb_vector vn = duckdb_data_chunk_get_vector(input, 1);
+  duckdb_vector vs = duckdb_data_chunk_get_vector(input, 2);
+  duckdb_vector vc = duckdb_data_chunk_get_vector(input, 3);
+  auto *h = static_cast<duckdb_string_t *>(duckdb_vector_get_data(vh));
+  auto *n = static_cast<duckdb_string_t *>(duckdb_vector_get_data(vn));
+  auto *st = static_cast<int64_t *>(duckdb_vector_get_data(vs));
+  auto *c = static_cast<int32_t *>(duckdb_vector_get_data(vc));
+  uint64_t *h_ok = duckdb_vector_get_validity(vh);
+  uint64_t *n_ok = duckdb_vector_get_validity(vn);
+  uint64_t *s_ok = duckdb_vector_get_validity(vs);
+  uint64_t *c_ok = duckdb_vector_get_validity(vc);
+  auto *out = static_cast<int64_t *>(duckdb_vector_get_data(output));
+  duckdb_vector_ensure_validity_writable(output);
+  uint64_t *out_ok = duckdb_vector_get_validity(output);
+
+  int32_t cs_id = -1;
+  const CHARSET_INFO *cs = nullptr;
+  std::string hbuf, nbuf;
+  for (idx_t i = 0; i < rows; i++) {
+    out[i] = 0;
+    if (!valid(h_ok, i) || !valid(n_ok, i) || !valid(s_ok, i) ||
+        !valid(c_ok, i)) {
+      duckdb_validity_set_row_invalid(out_ok, i);
+      continue;
+    }
+    if (c[i] != cs_id) {
+      cs_id = c[i];
+      cs = cs_id > 0 ? get_charset(static_cast<uint>(cs_id), MYF(0))
+                     : nullptr;
+      if (cs == nullptr) {
+        duckdb_scalar_function_set_error(info,
+                                         "mysql_locate: unknown collation");
+        return;
+      }
+    }
+    const char *hay, *needle;
+    size_t hay_len, needle_len;
+    if (native_text(cs, duckdb_string_t_data(&h[i]),
+                    duckdb_string_t_length(h[i]), &hbuf, &hay, &hay_len) ||
+        native_text(cs, duckdb_string_t_data(&n[i]),
+                    duckdb_string_t_length(n[i]), &nbuf, &needle,
+                    &needle_len)) {
+      duckdb_scalar_function_set_error(
+          info, "mysql_locate: a value has no conversion to the collation's "
+                "character set");
+      return;
+    }
+    if (st[i] <= 0) continue;  // 0
+    const int64_t start_pos = st[i] - 1;
+    if (static_cast<uint64_t>(start_pos) >
+        cs->cset->numchars(cs, hay, hay + hay_len))
+      continue;  // 0
+    const size_t start_byte = cs->cset->charpos(
+        cs, hay, hay + hay_len, static_cast<size_t>(start_pos));
+    if (needle_len == 0) {  // found the empty string at the start
+      out[i] = start_pos + 1;
+      continue;
+    }
+    my_match_t match;
+    if (start_byte <= hay_len &&
+        cs->coll->strstr(cs, hay + start_byte, hay_len - start_byte, needle,
+                         needle_len, &match))
+      out[i] = static_cast<int64_t>(match.mb_len) + start_pos + 1;
+  }
+}
+
+void mysql_locate(duckdb_function_info info, duckdb_data_chunk input,
+                  duckdb_vector output) {
+  try {
+    locate_rows(info, input, output);
+  } catch (...) {
+    duckdb_scalar_function_set_error(info, "mysql_locate: out of memory");
+  }
+}
+
 }  // namespace
 
 bool register_mysql_functions(duckdb_connection con, std::string *err) {
@@ -185,6 +289,7 @@ bool register_mysql_functions(duckdb_connection con, std::string *err) {
   duckdb_logical_type blob = duckdb_create_logical_type(DUCKDB_TYPE_BLOB);
   duckdb_logical_type integer = duckdb_create_logical_type(DUCKDB_TYPE_INTEGER);
   duckdb_logical_type boolean = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
+  duckdb_logical_type bigint = duckdb_create_logical_type(DUCKDB_TYPE_BIGINT);
 
   duckdb_scalar_function like = duckdb_create_scalar_function();
   duckdb_scalar_function_set_name(like, "mysql_like");
@@ -207,11 +312,25 @@ bool register_mysql_functions(duckdb_connection con, std::string *err) {
            duckdb_register_scalar_function(con, weight) == DuckDBError;
   duckdb_destroy_scalar_function(&weight);
 
+  duckdb_scalar_function locate = duckdb_create_scalar_function();
+  duckdb_scalar_function_set_name(locate, "mysql_locate");
+  duckdb_scalar_function_add_parameter(locate, varchar);
+  duckdb_scalar_function_add_parameter(locate, varchar);
+  duckdb_scalar_function_add_parameter(locate, bigint);
+  duckdb_scalar_function_add_parameter(locate, integer);
+  duckdb_scalar_function_set_return_type(locate, bigint);
+  duckdb_scalar_function_set_function(locate, mysql_locate);
+  failed = failed ||
+           duckdb_register_scalar_function(con, locate) == DuckDBError;
+  duckdb_destroy_scalar_function(&locate);
+
   duckdb_destroy_logical_type(&varchar);
   duckdb_destroy_logical_type(&blob);
   duckdb_destroy_logical_type(&integer);
   duckdb_destroy_logical_type(&boolean);
-  if (failed) *err = "cannot register the DuckDB functions mysql_like, mysql_weight";
+  duckdb_destroy_logical_type(&bigint);
+  if (failed) *err = "cannot register the DuckDB functions mysql_like, mysql_weight, "
+                     "mysql_locate";
   return failed;
 }
 

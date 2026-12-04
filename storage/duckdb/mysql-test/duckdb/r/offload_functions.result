@@ -45,10 +45,8 @@ Got one of the listed errors
 SET SESSION use_secondary_engine = FORCED;
 SELECT id, LENGTH(sl) FROM fx ORDER BY id;
 Got one of the listed errors
+# INSTR under a non-binary collation: mysql_locate() since DWL#9 2d
 # SELECT id, INSTR(sc, 'h') FROM fx ORDER BY id
-SET SESSION use_secondary_engine = FORCED;
-SELECT id, INSTR(sc, 'h') FROM fx ORDER BY id;
-Got one of the listed errors
 # SELECT id, TRIM(BOTH 'xy' FROM s) FROM fx ORDER BY id
 SET SESSION use_secondary_engine = FORCED;
 SELECT id, TRIM(BOTH 'xy' FROM s) FROM fx ORDER BY id;

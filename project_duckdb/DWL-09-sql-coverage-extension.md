@@ -1,6 +1,6 @@
 # DWL#9: SQL coverage extension
 
-Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, steps 2a LIKE and 2b string expressions done 2026-12-01, 2c DISTINCT and set operations 2026-12-04; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
+Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, steps 2a LIKE and 2b string expressions done 2026-12-01, 2c DISTINCT and set operations, 2d INSTR / LOCATE 2026-12-04, item 2 complete; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -41,6 +41,43 @@ InnoDB today.
 
 Each item: translated exactly or refused with a reason; the offload
 reason list, the SQL coverage tracker and HOWTO section 6 updated.
+
+#### Step 2d as implemented (2026-12-04)
+
+- `mysql_locate(haystack VARCHAR, needle VARCHAR, start BIGINT, collation
+  INTEGER) → BIGINT` (`duckdb_mysql_functions.cc`), a port of
+  `Item_func_locate::val_int()`: both values converted to the collation's
+  character set (`native_text()`, now shared), start ≤ 0 or beyond the
+  number of characters → 0, an empty needle → the start position, else
+  the collation's `strstr` from the start character (`charpos`), the
+  match's character offset + start. NULL in, NULL out. (The design note
+  named it `mysql_instr()` with the collation's `instr`; MySQL's LOCATE
+  uses `strstr`, so the function follows it.)
+- Generator (`duckdb_offload_functions.cc`): INSTR, LOCATE and POSITION
+  by the function's own collation (not the arguments', which a COLLATE
+  can change): a binary collation with two arguments keeps DuckDB's
+  `instr`; every other case calls `mysql_locate()`, also LOCATE's start
+  position (an integer; NULL gives NULL; another number refused,
+  `integer_argument`: MySQL's `val_int()` rounds it). A NULL haystack or
+  needle gives NULL. A column or expression of another character set than
+  the collation's, which is not utf8mb4, is refused (`locate_charset`).
+- `x COLLATE c` is now translated everywhere as the text of `x`
+  (`Item_func::COLLATE_FUNC`): MySQL requires `c` to belong to `x`'s
+  character set, and every collation-dependent operation reads the
+  collation from the item (comparisons key it with `mysql_weight()`, LIKE
+  and LOCATE pass it to MySQL's code). Refused before as
+  `unsupported_function:collate`.
+- MTR `offload_locate_ci` (22 queries against InnoDB: INSTR / LOCATE /
+  POSITION under 6 collations and a binary one, sharp s, Turkish i,
+  emoji, Å / AA, latin1, cp1251; start positions constant and from a
+  column, 0, negative, NULL, beyond the end, with an empty needle; a
+  column as needle, COLLATE on the needle, NULL arguments; in WHERE,
+  ORDER BY and GROUP BY; a DECIMAL start position refused).
+- Seen while writing the tutorial: `LOCATE('GARCIA' COLLATE
+  utf8mb4_0900_as_cs, name)` returns 6 for 'jose garcia' on InnoDB too
+  (DuckDB, running MySQL's code, agrees); why MySQL's case-sensitive
+  search matches there is not understood yet, so the tutorial does not use
+  it.
 
 #### Step 2c as implemented (2026-12-04)
 

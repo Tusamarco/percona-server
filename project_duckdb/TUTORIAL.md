@@ -518,6 +518,20 @@ SELECT COUNT(*) FROM customers WHERE name LIKE REPEAT('%', 300);
 -- ERROR 3877: ... cannot run this query: like_pattern_wildcards
 ```
 
+INSTR, LOCATE and POSITION search with the same rules (since DWL-09
+step 2d); positions count characters:
+
+```sql
+SELECT id, name, LOCATE('garcia', name) AS pos FROM customers WHERE id <= 3 ORDER BY id;
+-- 6 for José García, jose garcia and JOSE GARCÍA
+SELECT id, city, INSTR(city, 'koln') AS pos FROM customers WHERE id IN (4, 5) ORDER BY id;
+-- 11 for Straße 5, Köln (ß is one character), 12 for Strasse 5, Koln
+SELECT id, LOCATE('a', name, 5) AS from_5 FROM customers WHERE id <= 3 ORDER BY id;
+-- 7: the first a (or á) from the fifth character
+SELECT id, name FROM customers WHERE LOCATE('smith', name) > 0 ORDER BY id;
+-- 8 Zoë 100% Smith, 9 Zoe_Smith
+```
+
 The next section uses the same table.
 
 ### 4.7 Text expressions: compare, group and sort by MySQL's rules

@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-56 tests (about 1.5 hours with a debug build); see
+57 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -680,7 +680,8 @@ otherwise it runs on InnoDB:
   (English names; not the week codes %U %u %V %v %X %x; GROUP BY on it, and
   ORDER BY on numeric formats such as '%Y-%m'), FLOOR, CEILING, SIGN, TRUNCATE, SQRT, LN, LOG,
   GREATEST / LEAST of numbers, CHAR_LENGTH, LENGTH, SUBSTRING, LEFT, RIGHT,
-  CONCAT, CONCAT_WS, TRIM, REPLACE, REVERSE, LPAD, RPAD, INSTR, LOCATE
+  CONCAT, CONCAT_WS, TRIM, REPLACE, REVERSE, LPAD, RPAD, INSTR, LOCATE,
+  POSITION (every collation, LOCATE with a start position), `x COLLATE c`
   (refused because DuckDB differs: UPPER, LOWER, ASCII, EXP, POW,
   EXTRACT(WEEK)); COUNT, COUNT
   (DISTINCT), SUM, AVG (also DISTINCT), MIN, MAX; DISTINCT, GROUP BY, HAVING,
@@ -899,7 +900,26 @@ In the DuckDB SQL (`EXPLAIN`, then `SHOW WARNINGS`) a DISTINCT appears as
 `row_number() OVER (PARTITION BY ...)` filtered against a count of the
 right rows with `IS NOT DISTINCT FROM`.
 
-Still to come (DWL-09 item 2): INSTR / LOCATE (2d).
+### INSTR, LOCATE, POSITION on any collation (since DWL-09 step 2d, 2026-12-04)
+
+INSTR, LOCATE (also with its start position) and POSITION run in DuckDB
+under every collation with MySQL's result: on a binary collation
+DuckDB's `instr`, otherwise a third function the plugin registers,
+`mysql_locate()`, which runs MySQL's own search (the collation's
+`strstr`, as `Item_func_locate::val_int()`). The position counts
+characters (`INSTR('Straße 5, Köln', 'koln')` is 11: `ß` is one
+character, `ö` matches `o` under `_ai_ci`); a start position of 0, a
+negative one or one beyond the end gives 0, an empty needle the start
+position, NULL gives NULL (TUTORIAL.md section 4.6).
+
+Stays on InnoDB: a start position that is not an integer
+(`integer_argument:locate`: MySQL rounds it, and DuckDB might not round
+the same way), a column or expression whose character set the
+collation's cannot hold (`locate_charset`).
+
+`x COLLATE c` is translated too (since 2026-12-04): the text of `x`, with
+`c` for what compares it (`name COLLATE utf8mb4_0900_as_cs = 'José'` is
+compared on MySQL's weights under `as_cs`).
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -1675,7 +1695,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 56 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 57 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

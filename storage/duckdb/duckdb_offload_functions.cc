@@ -940,6 +940,12 @@ bool Generator::function(Item_func *fn, std::string *out) {
       *out = all.empty() ? "TRUE" : "(" + all + ")";
       return false;
     }
+    case Item_func::COLLATE_FUNC:
+      // x COLLATE c: the same text (MySQL requires c to belong to x's
+      // character set); the collation is the item's, which every
+      // collation-dependent operation reads (comparisons key it with
+      // mysql_weight(), LIKE / LOCATE pass it to MySQL's code) (DWL#9).
+      return expr(args[0], out);
     case Item_func::LIKE_FUNC: {
       Item *a = args[0]->real_item();
       if (!is_string(a) || is_constant(a)) return refuse("like_argument");
@@ -1617,18 +1623,48 @@ bool Generator::function(Item_func *fn, std::string *out) {
            name + "(" + a + ", CAST(" + l + " AS INTEGER), " + pad + ") END)";
     return false;
   }
-  if (name == "instr" || (name == "locate" && n == 2)) {
-    // A search under the arguments' collation: every non-constant string
-    // argument binary (a constant takes the column's collation).
-    for (unsigned i = 0; i < 2; i++) {
-      Item *a = args[i]->real_item();
-      if (!is_constant(a) && (a->collation.collation->state & MY_CS_BINSORT) == 0)
-        return refuse_collation(a);
-    }
-    // The parser builds LOCATE(substr, str) with str first, as INSTR.
+  if (name == "instr" || name == "locate") {
+    // INSTR, LOCATE, POSITION: a search under the function's collation, both
+    // arguments converted to it (Item_func_locate::val_int()). The parser
+    // builds LOCATE(substr, str) with str first, as INSTR.
+    const CHARSET_INFO *cs = fn->collation.collation;
+    // A NULL haystack or needle: NULL.
+    for (unsigned i = 0; i < 2; i++)
+      if (args[i]->real_item()->type() == Item::NULL_ITEM) {
+        *out = "CAST(NULL AS BIGINT)";
+        return false;
+      }
     std::string hay, needle;
     if (text_arg(0, &hay) || text_arg(1, &needle)) return true;
-    *out = "CAST(instr(" + hay + ", " + needle + ") AS BIGINT)";
+    if (n == 2 && (cs->state & MY_CS_BINSORT) != 0) {
+      // A binary collation of any character set: a character matches only
+      // itself, and DuckDB's instr counts the characters of the UTF-8 text.
+      *out = "CAST(instr(" + hay + ", " + needle + ") AS BIGINT)";
+      return false;
+    }
+    // Any other collation, and the start position (DWL#9 2d): MySQL's own
+    // strstr in DuckDB (mysql_locate()). A column or expression must
+    // convert to the collation's character set without loss (else the
+    // query would stop with an error); MySQL checked the constants.
+    for (unsigned i = 0; i < 2; i++) {
+      Item *a = args[i]->real_item();
+      const CHARSET_INFO *from = a->collation.collation;
+      if (!is_constant(a) && strcmp(from->csname, cs->csname) != 0 &&
+          strcmp(cs->csname, "utf8mb4") != 0)
+        return refuse(std::string("locate_charset (") + from->csname +
+                      " as " + cs->m_coll_name + ")");
+    }
+    // The start position: an integer (MySQL's val_int() would round any
+    // other number), or NULL (the result is NULL).
+    std::string start = "1";
+    if (n == 3) {
+      if (args[2]->real_item()->type() == Item::NULL_ITEM)
+        start = "NULL";
+      else if (int_arg(2, &start))
+        return true;
+    }
+    *out = "mysql_locate(" + hay + ", " + needle + ", CAST(" + start +
+           " AS BIGINT), " + std::to_string(cs->number) + ")";
     return false;
   }
   if (name == "cast_as_signed" || name == "cast_as_unsigned" ||
