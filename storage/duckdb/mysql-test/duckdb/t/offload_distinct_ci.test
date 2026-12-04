@@ -1,0 +1,115 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#9 item 2c (2026-12-04): DISTINCT and set operations on strings whose
+# equal values may differ in bytes ('Paris', 'paris'; 'a', 'a ' under PAD
+# SPACE), compared on their collation keys: SELECT DISTINCT (also with
+# GROUP BY, aggregates, ORDER BY, LIMIT, expressions), UNION / UNION ALL in
+# any mix, INTERSECT and EXCEPT, DISTINCT and ALL, NULLs, chains of three.
+# duckdb_grouped_spelling = ANY: values compared with InnoDB
+# case-insensitively and row counts compared exactly; STRICT: byte for
+# byte where each key has one spelling, refused where it has two.
+--source ../include/have_duckdb.inc
+CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+  country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
+CREATE TABLE town (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+  country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
+CREATE TABLE pads (id INT PRIMARY KEY, b VARCHAR(10) COLLATE utf8mb4_bin) SECONDARY_ENGINE = duckdb;
+INSERT INTO city VALUES (1, 'Paris', 'France'), (2, 'paris', 'France'), (3, 'PARIS', 'France'),
+  (4, 'Rome', 'Italy'), (5, 'ROME', 'Italy'), (6, 'Lyon', 'France'), (7, NULL, NULL),
+  (8, 'Lyon', 'France'), (9, 'Milano', 'Italy');
+INSERT INTO town VALUES (1, 'PARIS', 'FRANCE'), (2, 'lyon', 'France'), (3, 'Torino', 'Italy'),
+  (4, NULL, NULL), (5, 'Paris', 'France'), (6, 'Milano', 'Italy');
+INSERT INTO pads VALUES (1, 'a'), (2, 'a '), (3, 'b'), (4, 'b'), (5, NULL);
+ALTER TABLE city SECONDARY_LOAD;
+ALTER TABLE town SECONDARY_LOAD;
+ALTER TABLE pads SECONDARY_LOAD;
+--source ../include/wait_applier.inc
+
+--echo # ANY (default): DISTINCT
+--let $query= SELECT DISTINCT name FROM city ORDER BY name
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT DISTINCT name FROM city) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT DISTINCT name, country FROM city ORDER BY name, country
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT DISTINCT CONCAT(name, '') AS n FROM city ORDER BY n LIMIT 2
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT DISTINCT b FROM pads) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT DISTINCT b, LEFT(b, 1) FROM pads) d
+--source ../include/duckdb_compare.inc
+--echo # DISTINCT with GROUP BY and aggregates
+--let $query= SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name ORDER BY country, n
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT DISTINCT COUNT(*) AS n, MAX(country) FROM city GROUP BY name ORDER BY n
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name) d
+--source ../include/duckdb_compare.inc
+
+--echo # ANY: UNION, INTERSECT, EXCEPT (DISTINCT and ALL, chains, NULLs)
+--let $query= SELECT name FROM city UNION SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city UNION SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city UNION ALL SELECT name FROM town UNION SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city UNION SELECT name FROM town UNION ALL SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name, country FROM city UNION SELECT name, country FROM town ORDER BY 1, 2
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT name FROM city INTERSECT SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT name FROM city EXCEPT SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT name FROM city INTERSECT ALL SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city INTERSECT ALL SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name FROM city EXCEPT ALL SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city EXCEPT ALL SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city INTERSECT SELECT name FROM town INTERSECT SELECT name FROM city WHERE id < 7) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT name FROM city EXCEPT ALL SELECT name FROM town EXCEPT ALL SELECT name FROM town) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name, country FROM city INTERSECT SELECT name, country FROM town ORDER BY 1, 2
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT COUNT(*) FROM (SELECT b FROM pads UNION SELECT b FROM pads WHERE id = 1) d
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT b FROM pads INTERSECT ALL SELECT b FROM pads WHERE id IN (2, 3)) d
+--source ../include/duckdb_compare.inc
+
+--echo # STRICT: byte for byte where each key has one spelling, refused otherwise
+SET SESSION duckdb_grouped_spelling = STRICT;
+--let $query= SELECT DISTINCT name FROM city WHERE id IN (4, 6, 8, 9) ORDER BY name
+--source ../include/duckdb_compare.inc
+--let $query= SELECT DISTINCT name FROM city ORDER BY name
+--source ../include/duckdb_refused.inc
+--let $query= SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name ORDER BY country, n
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name FROM city WHERE id > 5 UNION SELECT name FROM town WHERE id > 2 ORDER BY 1
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name FROM city UNION SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_refused.inc
+--let $query= SELECT name FROM city WHERE id > 5 INTERSECT SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_compare.inc
+--let $query= SELECT name FROM city INTERSECT ALL SELECT name FROM town ORDER BY 1
+--source ../include/duckdb_refused.inc
+SET SESSION duckdb_grouped_spelling = DEFAULT;
+
+DROP TABLE city, town, pads;
+--source ../include/cleanup.inc

@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-55 tests (about 1.5 hours with a debug build); see
+56 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -398,7 +398,7 @@ How string comparisons follow the MySQL collation in DuckDB:
 | binary strings (`BINARY`, `VARBINARY`, `BLOB`), NO PAD binary (`utf8mb4_0900_bin`) | the bytes | Exact. |
 | PAD SPACE binary (`utf8mb4_bin`, `utf8mb3_bin`) | CHAR columns: the value itself (stored without trailing spaces, since 2026-11-26); VARCHAR and expressions: the value without trailing spaces (`rtrim`); a padded key to sort | `'a' = 'a '` as MySQL. |
 | `latin1_bin`, `ascii_bin` | the hidden weight column; for expressions (no weight column) the value, as the bytes and their order match | Exact. |
-| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text; LIKE through MySQL's own LIKE code run in DuckDB (DWL-09 2a); string expressions (`SUBSTRING(name, 1, 3) = ...`, `GROUP BY LEFT(name, 1)`) through MySQL's weight computed in DuckDB (2b). Not supported yet: SELECT DISTINCT and set operations on such strings, UPPER / LOWER. |
+| every other collation: `_ci`, `_ai_ci`, `_as_cs`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci` and other non-UTF-8 ones | the hidden weight column `__w_<col>`: MySQL's own sort weight of each value, computed at load and by the applier | Comparisons, GROUP BY, ORDER BY, joins and DISTINCT counts exactly as InnoDB, including accents and non-ASCII text; LIKE through MySQL's own LIKE code run in DuckDB (DWL-09 2a); string expressions (`SUBSTRING(name, 1, 3) = ...`, `GROUP BY LEFT(name, 1)`) through MySQL's weight computed in DuckDB (2b); SELECT DISTINCT and UNION / INTERSECT / EXCEPT on the collation keys (2c). Not supported yet: UPPER / LOWER. |
 
 A value shown from a group (`GROUP BY name` under `_ci`) can be any of the
 values the collation calls equal (`'José'`, `'jose'`): MySQL shows the
@@ -652,8 +652,9 @@ otherwise it runs on InnoDB:
   scalar subqueries the server turns into joins, and UNION, INTERSECT,
   EXCEPT (DISTINCT or ALL, nested, with ORDER BY / LIMIT). The columns of a
   set operation must not mix kinds (number with string, TIMESTAMP with
-  DATETIME: refused), and UNION DISTINCT, INTERSECT and EXCEPT need
-  binary or `_0900_bin` strings. Subqueries: IN, NOT IN (with NULLs),
+  DATETIME: refused). On `_ci` and PAD SPACE strings UNION DISTINCT,
+  INTERSECT and EXCEPT (DISTINCT and ALL) compare the collation keys, as
+  MySQL (since DWL-09 2c). Subqueries: IN, NOT IN (with NULLs),
   EXISTS, scalar subqueries in any clause, correlated or not, ANY / ALL.
   Not offloaded: LATERAL, recursive CTEs, row subqueries `(a, b) IN (...)`,
   IN on `_bin` / `_ci` strings, a correlated scalar subquery without an
@@ -695,9 +696,10 @@ otherwise it runs on InnoDB:
   (`SUBSTRING(name, 1, 3) = 'abc'`, `GROUP BY LEFT(name, 1)`, `ORDER BY
   CONCAT(...)`, MIN / MAX, simple CASE, `name IN (SELECT ...)` with both
   sides under the same collation) are compared by MySQL's weight computed
-  in DuckDB (DWL-09 2b). Not offloaded on non-`_bin` strings: SELECT
-  DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries mixing two
-  collations, and UPPER / LOWER (not translated). A grouped string
+  in DuckDB (DWL-09 2b). SELECT DISTINCT (also after GROUP BY and
+  aggregates) and UNION / INTERSECT / EXCEPT, DISTINCT and ALL, compare
+  the collation keys (2c). Not offloaded on non-`_bin` strings: IN
+  subqueries mixing two collations, and UPPER / LOWER (not translated). A grouped string
   column shown in a join (`_ci` or PAD SPACE), a grouped string
   expression, MIN / MAX of such strings in a join: a group may hold
   values equal under the collation but spelled differently (`'Done'`,
@@ -872,8 +874,32 @@ against 2.3 to 5.5 s on InnoDB for comparisons, IN, GROUP BY, ORDER BY
 and MIN / MAX of expressions, against 0.085 s for a plain column
 compared through its stored weight. Results identical.
 
-Still to come (DWL-09 item 2): SELECT DISTINCT and UNION / INTERSECT /
-EXCEPT on such strings (2c), INSTR / LOCATE (2d).
+### DISTINCT and set operations on any collation (since DWL-09 step 2c, 2026-12-04)
+
+`SELECT DISTINCT` and UNION, INTERSECT, EXCEPT compare rows; a `_ci` or
+PAD SPACE string compares by its collation (`'Rome' = 'ROME'`, `'a' =
+'a '` under PAD SPACE). They run in DuckDB on the collation keys of the
+columns (the weight columns, `mysql_weight()`, the PAD SPACE key), with
+MySQL's results (TUTORIAL.md section 4.8):
+
+- `SELECT DISTINCT`, also after GROUP BY, HAVING and aggregates, with
+  ORDER BY and LIMIT: DuckDB's `DISTINCT ON` the keys of the select list;
+- UNION DISTINCT and UNION ALL in any mix: the rows chained, then one row
+  per key up to the last DISTINCT, as MySQL evaluates them;
+- INTERSECT and EXCEPT, DISTINCT and ALL, chains of several: the left
+  rows with (without) a right row of the same keys, NULLs matching NULLs;
+  the ALL forms keep the multiplicities (min of the two counts, the
+  difference); the values come from the left query, as in MySQL;
+- the spelling a group shows follows `duckdb_grouped_spelling`: ANY (the
+  default) one of the group's; STRICT the query runs on InnoDB when a group
+  holds several spellings (`grouped_string_value_in_join`).
+
+In the DuckDB SQL (`EXPLAIN`, then `SHOW WARNINGS`) a DISTINCT appears as
+`SELECT DISTINCT ON (t0."__w_name") ...`, an INTERSECT ALL as a
+`row_number() OVER (PARTITION BY ...)` filtered against a count of the
+right rows with `IS NOT DISTINCT FROM`.
+
+Still to come (DWL-09 item 2): INSTR / LOCATE (2d).
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -1649,7 +1675,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 55 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 56 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

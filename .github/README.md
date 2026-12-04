@@ -118,7 +118,7 @@ The function-by-function version of both paths is in the
 | Performance work against AliSQL and MariaDB: native DuckDB storage (`repository.duckdb`), correlated subqueries as LATERAL, NOT EXISTS / EXISTS inside OR as anti / semi joins, fewer casts, CHAR compared without rtrim | done (2026-11-25/26) — see [Performance](#performance) |
 | FULL scope guard (DWL-07) | done |
 | TPC-H, 22 queries (correctness check at scale factor 0.01) | **22 of 22 offloaded with identical results**, none wrong — [details](/project_duckdb/tpch/README.md); all 22 also run offloaded in HammerDB TPROC-H at scale factor 100 on a release build |
-| Tests | 55 MTR tests (one with a source and a replica), each offloaded query run with offload OFF and FORCED and the results compared; 43 unit tests |
+| Tests | 56 MTR tests (one with a source and a replica), each offloaded query run with offload OFF and FORCED and the results compared; 43 unit tests |
 
 Not yet supported:
 - Window functions, ROLLUP, GROUP_CONCAT.

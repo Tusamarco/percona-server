@@ -1,0 +1,62 @@
+CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
+CREATE TABLE town (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
+CREATE TABLE pads (id INT PRIMARY KEY, b VARCHAR(10) COLLATE utf8mb4_bin) SECONDARY_ENGINE = duckdb;
+INSERT INTO city VALUES (1, 'Paris', 'France'), (2, 'paris', 'France'), (3, 'PARIS', 'France'),
+(4, 'Rome', 'Italy'), (5, 'ROME', 'Italy'), (6, 'Lyon', 'France'), (7, NULL, NULL),
+(8, 'Lyon', 'France'), (9, 'Milano', 'Italy');
+INSERT INTO town VALUES (1, 'PARIS', 'FRANCE'), (2, 'lyon', 'France'), (3, 'Torino', 'Italy'),
+(4, NULL, NULL), (5, 'Paris', 'France'), (6, 'Milano', 'Italy');
+INSERT INTO pads VALUES (1, 'a'), (2, 'a '), (3, 'b'), (4, 'b'), (5, NULL);
+ALTER TABLE city SECONDARY_LOAD;
+ALTER TABLE town SECONDARY_LOAD;
+ALTER TABLE pads SECONDARY_LOAD;
+# ANY (default): DISTINCT
+# SELECT DISTINCT name FROM city ORDER BY name
+# SELECT COUNT(*) FROM (SELECT DISTINCT name FROM city) d
+# SELECT DISTINCT name, country FROM city ORDER BY name, country
+# SELECT DISTINCT CONCAT(name, '') AS n FROM city ORDER BY n LIMIT 2
+# SELECT COUNT(*) FROM (SELECT DISTINCT b FROM pads) d
+# SELECT COUNT(*) FROM (SELECT DISTINCT b, LEFT(b, 1) FROM pads) d
+# DISTINCT with GROUP BY and aggregates
+# SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name ORDER BY country, n
+# SELECT DISTINCT COUNT(*) AS n, MAX(country) FROM city GROUP BY name ORDER BY n
+# SELECT COUNT(*) FROM (SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name) d
+# ANY: UNION, INTERSECT, EXCEPT (DISTINCT and ALL, chains, NULLs)
+# SELECT name FROM city UNION SELECT name FROM town ORDER BY 1
+# SELECT COUNT(*) FROM (SELECT name FROM city UNION SELECT name FROM town) d
+# SELECT COUNT(*) FROM (SELECT name FROM city UNION ALL SELECT name FROM town UNION SELECT name FROM town) d
+# SELECT COUNT(*) FROM (SELECT name FROM city UNION SELECT name FROM town UNION ALL SELECT name FROM town) d
+# SELECT name, country FROM city UNION SELECT name, country FROM town ORDER BY 1, 2
+# SELECT name FROM city INTERSECT SELECT name FROM town ORDER BY 1
+# SELECT name FROM city EXCEPT SELECT name FROM town ORDER BY 1
+# SELECT name FROM city INTERSECT ALL SELECT name FROM town ORDER BY 1
+# SELECT COUNT(*) FROM (SELECT name FROM city INTERSECT ALL SELECT name FROM town) d
+# SELECT name FROM city EXCEPT ALL SELECT name FROM town ORDER BY 1
+# SELECT COUNT(*) FROM (SELECT name FROM city EXCEPT ALL SELECT name FROM town) d
+# SELECT COUNT(*) FROM (SELECT name FROM city INTERSECT SELECT name FROM town INTERSECT SELECT name FROM city WHERE id < 7) d
+# SELECT COUNT(*) FROM (SELECT name FROM city EXCEPT ALL SELECT name FROM town EXCEPT ALL SELECT name FROM town) d
+# SELECT name, country FROM city INTERSECT SELECT name, country FROM town ORDER BY 1, 2
+# SELECT COUNT(*) FROM (SELECT b FROM pads UNION SELECT b FROM pads WHERE id = 1) d
+# SELECT COUNT(*) FROM (SELECT b FROM pads INTERSECT ALL SELECT b FROM pads WHERE id IN (2, 3)) d
+# STRICT: byte for byte where each key has one spelling, refused otherwise
+SET SESSION duckdb_grouped_spelling = STRICT;
+# SELECT DISTINCT name FROM city WHERE id IN (4, 6, 8, 9) ORDER BY name
+# SELECT DISTINCT name FROM city ORDER BY name
+SET SESSION use_secondary_engine = FORCED;
+SELECT DISTINCT name FROM city ORDER BY name;
+Got one of the listed errors
+# SELECT DISTINCT country, COUNT(*) AS n FROM city GROUP BY country, name ORDER BY country, n
+# SELECT name FROM city WHERE id > 5 UNION SELECT name FROM town WHERE id > 2 ORDER BY 1
+# SELECT name FROM city UNION SELECT name FROM town ORDER BY 1
+SET SESSION use_secondary_engine = FORCED;
+SELECT name FROM city UNION SELECT name FROM town ORDER BY 1;
+Got one of the listed errors
+# SELECT name FROM city WHERE id > 5 INTERSECT SELECT name FROM town ORDER BY 1
+# SELECT name FROM city INTERSECT ALL SELECT name FROM town ORDER BY 1
+SET SESSION use_secondary_engine = FORCED;
+SELECT name FROM city INTERSECT ALL SELECT name FROM town ORDER BY 1;
+Got one of the listed errors
+SET SESSION duckdb_grouped_spelling = DEFAULT;
+DROP TABLE city, town, pads;

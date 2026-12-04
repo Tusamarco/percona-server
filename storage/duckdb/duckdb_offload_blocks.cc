@@ -1282,6 +1282,22 @@ bool Generator::block_sql(Query_block *qb, const std::vector<std::string> *names
   // Select list: the top block casts each value to the type we read back; a
   // derived table keeps DuckDB types and names its columns.
   const bool distinct = qb->is_distinct() && !drop_distinct;
+  // DISTINCT over strings whose equal values may differ in bytes (_ci, PAD
+  // SPACE: 'Rome' and 'ROME'): DISTINCT ON the collation keys of the select
+  // items, after any GROUP BY / aggregate of this block, as MySQL's
+  // DISTINCT (DWL#9 2c). The value shown for such a string:
+  // duckdb_grouped_spelling ANY, one of the spellings; STRICT, checked over
+  // the row's keys (named window __dw): a key with two spellings stops the
+  // query with the marker, InnoDB answers.
+  bool keyed_distinct = false;
+  if (distinct)
+    for (Item *item : qb->visible_fields())
+      if (is_string(item) && str_mode(item) != StrMode::RAW &&
+          !exact_text(item, false))
+        keyed_distinct = true;
+  const bool strict_spelling =
+      grouped_spelling(m_thd) == GroupedSpelling::STRICT;
+  std::vector<std::string> distinct_keys;
   std::string select;
   size_t col = 0;
   for (Item *item : qb->visible_fields()) {
@@ -1289,14 +1305,32 @@ bool Generator::block_sql(Query_block *qb, const std::vector<std::string> *names
         (distinct || targets != nullptr))
       return refuse(distinct ? "json_or_geometry_in_distinct"
                              : "json_or_geometry_in_set_operation");
-    if (distinct && is_string(item) && str_mode(item) != StrMode::RAW &&
-        !exact_text(item, false))
-      return str_mode(item) == StrMode::PAD
-                 ? refuse("distinct_padded_string")
-                 : refuse_collation(item);
+    if (distinct && is_string(item) && str_mode(item) == StrMode::REFUSE)
+      return refuse_collation(item);
     std::string e, cast;
     Kind kind;
     if (output_kind(item, &kind, &cast) || expr(item, &e)) return true;
+    if (keyed_distinct) {
+      std::string key = e;
+      if (is_string(item) && str_mode(item) != StrMode::RAW &&
+          !exact_text(item, false)) {
+        // The item's key: its weight column / mysql_weight() / PAD SPACE
+        // key; after GROUP BY the key of the value itself (a column there
+        // may be an aggregate or any_value()).
+        const CHARSET_INFO *cs = item->collation.collation;
+        if (m_block->post_group
+                ? text_key(e, item, cs, &key)
+                : string_key(item, cs, false, item->max_length, &key))
+          return true;
+        if (strict_spelling) {
+          m_grouped_check = true;
+          e = "(CASE WHEN min(" + e + ") OVER __dw IS DISTINCT FROM max(" + e +
+              ") OVER __dw THEN error('" + kGroupedAmbiguous + "') ELSE " + e +
+              " END)";
+        }
+      }
+      distinct_keys.push_back(key);
+    }
     if (targets != nullptr) {
       // An operand of a set operation: cast to the column type MySQL
       // computed for the result. Mixing kinds (number and string, temporal
@@ -1372,12 +1406,19 @@ bool Generator::block_sql(Query_block *qb, const std::vector<std::string> *names
              (desc ? " DESC NULLS LAST" : " ASC NULLS FIRST");
   }
 
-  *sql = std::string("SELECT ") + (distinct ? "DISTINCT " : "") + select +
-         (from.empty() ? "" : " FROM " + from);
+  std::string keys;
+  for (const std::string &k : distinct_keys)
+    keys += (keys.empty() ? "" : ", ") + k;
+  *sql = std::string("SELECT ") +
+         (keyed_distinct ? "DISTINCT ON (" + keys + ") "
+                         : (distinct ? "DISTINCT " : "")) +
+         select + (from.empty() ? "" : " FROM " + from);
   for (size_t i = 0; i < where.size(); i++)
     *sql += (i == 0 ? " WHERE " : " AND ") + where[i];
   if (!group.empty()) *sql += " GROUP BY " + group;
   if (!having.empty()) *sql += " HAVING " + having;
+  if (keyed_distinct && strict_spelling)
+    *sql += " WINDOW __dw AS (PARTITION BY " + keys + ")";
   if (!order.empty()) *sql += " ORDER BY " + order;
   // A LIMIT 1 MySQL added to a subquery predicate (m_internal_limit, for its
   // EXISTS strategy) is not the query's: it would cut an IN list to one
@@ -1525,6 +1566,129 @@ bool Generator::subquery(Item_subselect *sub, std::string *out) {
   }
 }
 
+// A set operation comparing strings whose equal values may differ in bytes
+// (_ci, PAD SPACE: 'Rome', 'ROME'), as MySQL compares them: on the
+// collation keys of the columns (the weight column __w_cN every operand
+// carries, the PAD SPACE key, or the value), the operands combined left to
+// right as MySQL evaluates them (DWL#9 2c):
+// - UNION ALL: UNION ALL;
+// - UNION DISTINCT: UNION ALL, then one row per key (DISTINCT ON);
+// - INTERSECT / EXCEPT DISTINCT: the left rows with (without) a right row
+//   of the same keys (IS NOT DISTINCT FROM: NULLs match, as in set
+//   operations), then one row per key;
+// - INTERSECT / EXCEPT ALL: the left rows numbered per key, kept while the
+//   number is at most (above) the count of right rows with those keys.
+// The values come from the left operand, as MySQL's. Which spelling of a
+// key is shown follows duckdb_grouped_spelling: ANY, any; STRICT, a key
+// whose left rows hold two spellings stops the query with the marker
+// (InnoDB answers).
+bool Generator::combine_keyed(Query_term_set_op *t,
+                              const std::vector<Item *> &types,
+                              const std::vector<std::string> &cols,
+                              const std::vector<std::string> &operands,
+                              std::string *out) {
+  const Query_term_type op = t->term_type();
+  const bool strict = grouped_spelling(m_thd) == GroupedSpelling::STRICT;
+  auto key = [&](const std::string &a, size_t i) {
+    const std::string c = a + "." + cols[i];
+    if (!is_string(types[i])) return c;
+    switch (str_mode(types[i])) {
+      case StrMode::WEIGHT:
+        return a + "." + quote_ident(std::string(kWeightPrefix) + cols[i]);
+      case StrMode::PAD:
+        return pad_equal_key(c);
+      default:
+        return c;
+    }
+  };
+  auto keys = [&](const std::string &a) {
+    std::string k;
+    for (size_t i = 0; i < cols.size(); i++)
+      k += (k.empty() ? "" : ", ") + key(a, i);
+    return k;
+  };
+  auto equal = [&](const std::string &l, const std::string &r) {
+    std::string e;
+    for (size_t i = 0; i < cols.size(); i++)
+      e += (e.empty() ? "" : " AND ") + key(l, i) + " IS NOT DISTINCT FROM " +
+           key(r, i);
+    return e;
+  };
+  // The columns of a row of alias a; under STRICT a string column whose
+  // key holds two spellings in the input raises the marker.
+  auto projection = [&](const std::string &a) {
+    if (!strict) return a + ".*";
+    std::string p;
+    // The operands' layout: each value, then its weight column if any.
+    for (size_t i = 0; i < cols.size(); i++) {
+      const std::string c = a + "." + cols[i];
+      p += (p.empty() ? "" : ", ") +
+           (is_string(types[i]) && str_mode(types[i]) != StrMode::RAW
+                ? "(CASE WHEN min(" + c + ") OVER __dw IS DISTINCT FROM max(" +
+                      c + ") OVER __dw THEN error('" + kGroupedAmbiguous +
+                      "') ELSE " + c + " END) AS " + cols[i]
+                : c);
+      if (is_string(types[i]) && str_mode(types[i]) == StrMode::WEIGHT)
+        p += ", " + key(a, i);
+    }
+    return p;
+  };
+  auto window = [&](const std::string &a) {
+    return strict ? " WINDOW __dw AS (PARTITION BY " + keys(a) + ")"
+                  : std::string();
+  };
+  // One row per key of the rows of src.
+  auto distinct = [&](const std::string &src) {
+    return "SELECT DISTINCT ON (" + keys("u") + ") " + projection("u") +
+           " FROM (" + src + ") AS u" + window("u");
+  };
+  // Under STRICT, the rows of src checked for two spellings per key.
+  auto checked = [&](const std::string &src) {
+    if (!strict) return src;
+    return "SELECT " + projection("u") + " FROM (" + src + ") AS u" +
+           window("u");
+  };
+  if (strict) m_grouped_check = true;
+
+  std::string cur = operands[0];
+  for (size_t i = 1; i < operands.size(); i++) {
+    const int64_t idx = static_cast<int64_t>(i);
+    const std::string &right = operands[i];
+    switch (op) {
+      case QT_UNION: {
+        const std::string all = "(" + cur + ") UNION ALL (" + right + ")";
+        cur = idx <= t->last_distinct() ? distinct(all) : all;
+        break;
+      }
+      case QT_INTERSECT:
+      case QT_EXCEPT: {
+        const bool is_distinct = op == QT_INTERSECT
+                                     ? t->last_distinct() > 0
+                                     : idx >= t->first_distinct();
+        const bool keep_matching = op == QT_INTERSECT;
+        if (is_distinct) {
+          cur = distinct("SELECT l.* FROM (" + cur + ") AS l WHERE " +
+                         (keep_matching ? "" : "NOT ") +
+                         "EXISTS (SELECT 1 FROM (" + right + ") AS r WHERE " +
+                         equal("l", "r") + ")");
+        } else {
+          cur = "SELECT l.* EXCLUDE (__rn) FROM (SELECT x.*, row_number() "
+                "OVER (PARTITION BY " +
+                keys("x") + ") AS __rn FROM (" + checked(cur) +
+                ") AS x) AS l WHERE l.__rn " + (keep_matching ? "<=" : ">") +
+                " (SELECT count(*) FROM (" + right + ") AS r WHERE " +
+                equal("l", "r") + ")";
+        }
+        break;
+      }
+      default:
+        return refuse("set_operation_type");
+    }
+  }
+  *out = cur;
+  return false;
+}
+
 // A set operation (UNION, INTERSECT, EXCEPT, or a parenthesized query with
 // its own ORDER BY / LIMIT): `SELECT ... FROM ((c0) OP (c1) ...) AS tN
 // [ORDER BY] [LIMIT]`, printed by the post-processing block whose only
@@ -1553,17 +1717,21 @@ bool Generator::setop_sql(Query_term_set_op *t,
 
   const Query_term_type op = t->term_type();
   const size_t n = t->child_count();
-  // Comparing rows: strings must compare as bytes.
+  // Comparing rows: binary strings compare as bytes; strings whose equal
+  // values may differ in bytes (_ci, PAD SPACE) compare on their collation
+  // keys (keyed, below; DWL#9 2c).
   const bool compares = op == QT_INTERSECT || op == QT_EXCEPT ||
                         (op == QT_UNION && t->last_distinct() > 0);
+  bool keyed = false;
   if (compares)
     for (Item *type : types)
-      if (is_string(type) && str_mode(type) != StrMode::RAW)
-        return str_mode(type) == StrMode::PAD
-                   ? refuse("set_operation_padded_string")
-                   : refuse_collation(type);
+      if (is_string(type) && str_mode(type) != StrMode::RAW) {
+        if (str_mode(type) == StrMode::REFUSE) return refuse_collation(type);
+        keyed = true;
+      }
 
   std::string chain;
+  std::vector<std::string> operands;
   for (size_t i = 0; i < n; i++) {
     Query_term *c = t->child(i);
     std::string csql;
@@ -1581,6 +1749,10 @@ bool Generator::setop_sql(Query_term_set_op *t,
                         nullptr, &csql, &child_weights, true);
     m_block = outer;
     if (failed) return true;
+    if (keyed) {
+      operands.push_back(csql);
+      continue;
+    }
     if (i > 0) {
       const int64_t idx = static_cast<int64_t>(i);
       switch (op) {
@@ -1599,6 +1771,7 @@ bool Generator::setop_sql(Query_term_set_op *t,
     }
     chain += "(" + csql + ")";
   }
+  if (keyed && combine_keyed(t, types, cols, operands, &chain)) return true;
 
   TableInfo ti;
   ti.alias = "t" + std::to_string(m_next_alias++);

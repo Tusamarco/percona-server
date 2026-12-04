@@ -87,8 +87,10 @@
 --echo # LIKE on the SET value under its collation: mysql_like() (DWL#9 2a)
 --let $query= SELECT id FROM et WHERE s LIKE '%green%' ORDER BY id
 --source ../include/duckdb_compare.inc
+--echo # DISTINCT on an ENUM under a PAD SPACE collation: on its PAD SPACE key
+--echo # since DWL#9 2c (refused before)
 --let $query= SELECT DISTINCT es FROM et ORDER BY es
---source ../include/duckdb_refused.inc
+--source ../include/duckdb_compare.inc
 
 --echo # History table: archived ENUM / SET rows across a definition change
 GRANT DUCKDB_HISTORY_READER ON *.* TO root@localhost;

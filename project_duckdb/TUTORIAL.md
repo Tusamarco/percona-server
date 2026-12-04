@@ -600,11 +600,55 @@ tests); `ANY` serves more queries from DuckDB and changes no meaning.
 With `STRICT`, groups with a single spelling are still shown from
 DuckDB.
 
-Not yet in DuckDB (they run on InnoDB): `SELECT DISTINCT` and UNION /
-INTERSECT / EXCEPT on such text, UPPER / LOWER, and `IN (SELECT ...)`
-mixing two collations.
+Not yet in DuckDB (they run on InnoDB): UPPER / LOWER, and `IN (SELECT
+...)` mixing two collations. The next section uses the same tables.
+
+### 4.8 DISTINCT, UNION, INTERSECT and EXCEPT on text
+
+`SELECT DISTINCT` and the set operations compare rows, and text compares
+by the collation: `Málaga`, `Malaga` and `MÁLAGA` are one value. They run
+in DuckDB on the collation keys (since DWL-09 step 2c), with the tables of
+4.6 and 4.7:
 
 ```sql
+SET SESSION use_secondary_engine = FORCED;
+
+SELECT DISTINCT city FROM customers ORDER BY city;
+-- İstanbul, Málaga, Straße 5, Köln, Zürich: 4 values (Istanbul and İstanbul,
+-- Strasse and Straße are equal under utf8mb4_0900_ai_ci)
+
+SELECT DISTINCT LEFT(city, 3) AS c, COUNT(*) AS n FROM customers GROUP BY city ORDER BY c;
+-- İst 2, Mál 3, Str 2, Zür 2     (DISTINCT after GROUP BY and COUNT)
+
+SELECT name FROM customers INTERSECT SELECT name FROM vip ORDER BY 1;
+-- José García, Zoe_Smith          (the values come from the left query)
+
+SELECT name FROM customers EXCEPT SELECT name FROM vip ORDER BY 1;
+-- Ayse Yildiz, Ayşe Yıldız, Jürgen Groß, Zoë 100% Smith
+```
+
+Groß and Gross are one value (`ß` equals `ss` for `=`), shown once; Ayşe
+Yıldız and Ayse Yildiz are two: the dotless `ı` is another letter than
+`i` under this collation. InnoDB gives the same rows (`SET SESSION
+use_secondary_engine = OFF`).
+
+UNION, INTERSECT ALL and EXCEPT ALL too, also chained and mixed with
+UNION ALL; NULLs match each other, as in every set operation:
+
+```sql
+SELECT COUNT(*) FROM (SELECT name FROM customers UNION SELECT name FROM vip) u;   -- 6
+SELECT name FROM customers INTERSECT ALL SELECT name FROM vip ORDER BY 1;          -- José García, Zoe_Smith
+```
+
+Which spelling a group shows follows `duckdb_grouped_spelling` (4.7):
+with `ANY` one of them, with `STRICT` a group of several spellings sends
+the query to InnoDB:
+
+```sql
+SET SESSION duckdb_grouped_spelling = STRICT;
+SELECT DISTINCT city FROM customers ORDER BY city;
+-- FORCED: ERROR 3877: ... grouped_string_value_in_join ...
+SET SESSION duckdb_grouped_spelling = DEFAULT, use_secondary_engine = ON;
 DROP TABLE customers, vip;
 ```
 
@@ -1542,8 +1586,7 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 - Write to DuckDB directly: all writes go to InnoDB.
 - Offload everything: window functions, UPPER / LOWER, CAST of strings,
   DATE_FORMAT week codes (%U %u %V %v %X %x), SYSDATE(),
-  SELECT DISTINCT and UNION / INTERSECT / EXCEPT on non-binary
-  collations, UPPER / LOWER, functions on
+  UPPER / LOWER, functions on
   TIMESTAMP columns under a time zone with daylight saving, a grouped string in a join whose groups mix 'a' and
   'a ' (or 'A' and 'a'), GROUP_CONCAT, JSON
   functions, recursive CTEs, LATERAL. They run on InnoDB.

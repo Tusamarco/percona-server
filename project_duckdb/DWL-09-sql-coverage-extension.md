@@ -1,6 +1,6 @@
 # DWL#9: SQL coverage extension
 
-Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, steps 2a LIKE and 2b string expressions done 2026-12-01; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
+Affects: Percona Server 9.7 — Status: in progress (created 2026-11-28; item 2: design note 2026-11-30, steps 2a LIKE and 2b string expressions done 2026-12-01, 2c DISTINCT and set operations 2026-12-04; branch duckdb-beta-dwl9) — Target: Beta (high priority items), GA (the rest)
 
 Copyright (c) 2026-present, Marco Tusa.
 
@@ -41,6 +41,48 @@ InnoDB today.
 
 Each item: translated exactly or refused with a reason; the offload
 reason list, the SQL coverage tracker and HOWTO section 6 updated.
+
+#### Step 2c as implemented (2026-12-04)
+
+Coverage rule decided by Marco (2026-12-04): in beta, whatever is in the
+SQL standard and implemented in DuckDB is supported; nothing is left out
+as uncommon. So 2c covers every DISTINCT and every set operation on
+strings whose equal values may differ in bytes (`_ci`, PAD SPACE), not
+only the simple cases of the design note.
+
+- `SELECT DISTINCT` (`Generator::block_sql()`): when a select item is
+  such a string, `SELECT DISTINCT ON (<keys>)` over the keys of every item
+  (the weight column, `mysql_weight()` of an expression, the PAD SPACE
+  key, or the value), evaluated by DuckDB after the block's GROUP BY,
+  HAVING and aggregates, before ORDER BY / LIMIT, as MySQL's DISTINCT;
+  after GROUP BY the key is computed from the value itself
+  (`text_key()`). Under `duckdb_grouped_spelling = STRICT` each such value
+  is checked over the row's keys with a named window (`WINDOW __dw AS
+  (PARTITION BY <keys>)`, `min(v) OVER __dw IS DISTINCT FROM max(v) OVER
+  __dw` raises the marker): the single-table "smallest primary key" rule
+  of the design note is not used for DISTINCT (STRICT is the conservative
+  mode).
+- Set operations (`Generator::combine_keyed()`): when they compare such
+  strings, the operands (which carry their weight columns) are combined
+  left to right on the keys: UNION ALL as is; UNION DISTINCT as UNION ALL
+  then `DISTINCT ON` the keys; INTERSECT / EXCEPT DISTINCT as the left rows
+  with / without `EXISTS` a right row whose keys are `IS NOT DISTINCT
+  FROM` (NULLs match, as in set operations), then `DISTINCT ON`; INTERSECT
+  / EXCEPT ALL as the left rows numbered per key (`row_number() OVER
+  (PARTITION BY <keys>)`) kept while the number is at most / above the
+  count of right rows with those keys (the standard multiplicities). The
+  values come from the left operand, as MySQL's. Under STRICT the left
+  rows are checked for two spellings per key before the operation.
+- Verified in DuckDB v2.0 first (`duckq`): `DISTINCT ON` with GROUP BY and
+  with an ORDER BY outside the select list, named windows with
+  `DISTINCT ON` and `error()`, `* EXCLUDE`, `IS NOT DISTINCT FROM` on
+  NULLs.
+- MTR `offload_distinct_ci` (31 queries: DISTINCT with expressions,
+  ORDER BY / LIMIT, GROUP BY and aggregates, PAD SPACE `'a'` / `'a '`;
+  UNION / UNION ALL mixes in both orders, INTERSECT / EXCEPT DISTINCT and
+  ALL, chains of three, two columns, NULLs; under ANY values compared
+  case-insensitively and row counts exactly, under STRICT byte for byte
+  or refused).
 
 ### duckdb_grouped_spelling (decided 2026-12-02)
 

@@ -169,6 +169,10 @@ class Generator {
   bool cast(Item_func *fn, std::string *out);
   bool order_key(Item *item, std::string *out);
   bool enum_index(Item *item, std::string *out);
+  bool combine_keyed(Query_term_set_op *t, const std::vector<Item *> &types,
+                     const std::vector<std::string> &cols,
+                     const std::vector<std::string> &operands,
+                     std::string *out);
   bool text_key(const std::string &text, const Item *item,
                 const CHARSET_INFO *cs, std::string *out);
   bool weight_expr(Item *item, const CHARSET_INFO *cs, std::string *out);
