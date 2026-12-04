@@ -38,6 +38,8 @@
 #include "sql/table.h"
 #include "storage/duckdb/duckdb_offload.h"
 
+class Window;
+
 namespace duckdb_se {
 namespace offload {
 
@@ -154,6 +156,8 @@ class Generator {
   bool expr(Item *item, std::string *out);
   bool function(Item_func *fn, std::string *out);
   bool aggregate(Item_sum *s, std::string *out);
+  bool window_function(Item_sum *s, std::string *out);
+  bool window_over(const Window *w, std::string *out);
   bool operands(Item_func *fn, bool ordering, unsigned from, unsigned to,
                 std::vector<std::string> *ops);
   bool numeric(Item *item, std::string *out, bool in_decimal = false);

@@ -31,6 +31,8 @@
 #include "sql/sql_class.h"
 #include "sql/sql_locale.h"  // MY_LOCALE (lc_time_names)
 #include "sql/tztime.h"
+#include "sql/parse_tree_nodes.h"  // PT_order_list
+#include "sql/window.h"            // Window
 
 namespace duckdb_se {
 namespace offload {
@@ -631,8 +633,97 @@ bool Generator::temporal_arg(Item *item, std::string *out) {
   return expr(a, out);
 }
 
+// The OVER clause of a window function (DWL#9 item 1), from MySQL's
+// resolved window (named windows and inheritance already applied):
+// PARTITION BY the items' equality keys (weights / PAD SPACE keys for
+// strings, as GROUP BY), ORDER BY their sort keys with MySQL's NULL
+// placement (as the query's ORDER BY), so partitions and peers follow the
+// collation. The frame is added by the functions that use one.
+bool Generator::window_over(const Window *w, std::string *out) {
+  std::string partition;
+  if (const PT_order_list *p = w->effective_partition_by(); p != nullptr) {
+    for (ORDER *o = p->value.first; o != nullptr; o = o->next) {
+      Item *item = (*o->item)->real_item();
+      if (special_column(item) == SpecialColumn::OPAQUE)
+        return refuse("json_or_geometry_in_window");
+      std::string k;
+      if (is_string(item) && str_mode(item) != StrMode::RAW) {
+        if (string_key(item, item->collation.collation, false,
+                       item->max_length, &k))
+          return true;
+      } else if (expr(item, &k)) {
+        return true;
+      }
+      partition += (partition.empty() ? "" : ", ") + k;
+    }
+  }
+  std::string order;
+  if (const PT_order_list *ob = w->effective_order_by(); ob != nullptr) {
+    for (ORDER *o = ob->value.first; o != nullptr; o = o->next) {
+      Item *item = (*o->item)->real_item();
+      if (special_column(item) == SpecialColumn::OPAQUE)
+        return refuse("json_or_geometry_in_window");
+      // MySQL sorts ENUM / SET on the index, not the string.
+      const bool by_index =
+          special_column(item) == SpecialColumn::OTHER &&
+          down_cast<Item_field *>(item)->field->real_type() !=
+              MYSQL_TYPE_TIME2;
+      std::string k;
+      if (by_index ? enum_index(*o->item, &k) : order_key(*o->item, &k))
+        return true;
+      const bool desc = o->direction == ORDER_DESC;
+      order += (order.empty() ? "" : ", ") + k +
+               (desc ? " DESC NULLS LAST" : " ASC NULLS FIRST");
+    }
+  }
+  *out = "OVER (" +
+         (partition.empty() ? std::string() : "PARTITION BY " + partition) +
+         (!partition.empty() && !order.empty() ? " " : "") +
+         (order.empty() ? std::string() : "ORDER BY " + order) + ")";
+  return false;
+}
+
+// A window function (DWL#9 item 1). Step 1a: the ranking functions, which
+// ignore the frame (in SQL, MySQL and DuckDB alike).
+bool Generator::window_function(Item_sum *s, std::string *out) {
+  const Window *w = s->window();
+  if (w == nullptr) return refuse("window_without_window");
+  std::string over;
+  switch (s->sum_func()) {
+    case Item_sum::ROW_NUMBER_FUNC:
+    case Item_sum::RANK_FUNC:
+    case Item_sum::DENSE_RANK_FUNC:
+    case Item_sum::CUME_DIST_FUNC:
+    case Item_sum::PERCENT_RANK_FUNC: {
+      static const std::map<Item_sum::Sumfunctype, const char *> names = {
+          {Item_sum::ROW_NUMBER_FUNC, "row_number()"},
+          {Item_sum::RANK_FUNC, "rank()"},
+          {Item_sum::DENSE_RANK_FUNC, "dense_rank()"},
+          {Item_sum::CUME_DIST_FUNC, "cume_dist()"},
+          {Item_sum::PERCENT_RANK_FUNC, "percent_rank()"}};
+      if (window_over(w, &over)) return true;
+      *out = std::string(names.at(s->sum_func())) + " " + over;
+      return false;
+    }
+    case Item_sum::NTILE_FUNC: {
+      // NTILE(n): n a positive integer constant or parameter (MySQL checks
+      // it); its value at this execution.
+      Item *n = s->get_arg(0)->real_item();
+      if (!is_constant(n) || n->result_type() != INT_RESULT)
+        return refuse("ntile_argument");
+      const longlong v = n->val_int();
+      if (n->null_value || v <= 0) return refuse("ntile_argument");
+      if (window_over(w, &over)) return true;
+      *out = "ntile(" + std::to_string(v) + ") " + over;
+      return false;
+    }
+    default:
+      return refuse(std::string("window_function:") + s->func_name());
+  }
+}
+
 bool Generator::aggregate(Item_sum *s, std::string *out) {
-  if (s->m_is_window_function) return refuse("window_function");
+  if (s->m_is_window_function) return window_function(s, out);
   if (m_block->agg_depth > 0) return refuse("nested_aggregate");
   if (s->aggr_query_block != nullptr && m_block->qb != nullptr &&
       s->aggr_query_block != m_block->qb)

@@ -12,8 +12,11 @@ SET SESSION use_secondary_engine = ON;
 SELECT COUNT(*) FROM hist;
 COUNT(*)
 100
-SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist LIMIT 1;
-ERROR HY000: the DuckDB secondary engine cannot run this query: window
+SELECT id, GET_LOCK('guard', 0) FROM hist LIMIT 1;
+ERROR HY000: the DuckDB secondary engine cannot run this query: unsupported_function:get_lock
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist ORDER BY id LIMIT 1;
+id	ROW_NUMBER() OVER (ORDER BY id)
+0	1
 INSERT INTO hcopy SELECT id, v FROM hist;
 ERROR HY000: duckdb_history_scope=FULL: test.hist is a history table and only a SELECT can read it with its archived rows (this statement also writes, or is not a SELECT)
 SELECT COUNT(*) FROM hcopy;

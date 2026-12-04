@@ -666,6 +666,62 @@ SET SESSION duckdb_grouped_spelling = DEFAULT, use_secondary_engine = ON;
 DROP TABLE customers, vip;
 ```
 
+### 4.9 Window functions: ranking
+
+ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and NTILE run in
+DuckDB (since DWL-09 step 1a), with PARTITION BY and ORDER BY following
+MySQL's rules: text partitions and peers by the collation (`'north'` and
+`'NORTH'` are one partition under `_ci`), NULLs first in ascending order
+and last in descending, ENUM by its index; named windows (`WINDOW w AS
+(...)`), windows over a GROUP BY result, and in ORDER BY. With the
+`orders` table of section 3:
+
+```sql
+SET SESSION use_secondary_engine = FORCED;
+
+-- The two best totals per region, ties included
+SELECT region, customer, total, r, dr, rn FROM (
+  SELECT region, customer, SUM(amount) AS total,
+         RANK()       OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS r,
+         DENSE_RANK() OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS dr,
+         ROW_NUMBER() OVER (PARTITION BY region ORDER BY SUM(amount) DESC, customer) AS rn
+  FROM orders GROUP BY region, customer) t
+WHERE dr <= 2 ORDER BY region, rn;
+-- east  998   5988.00  1  1  1
+-- east  1998  5988.00  1  1  2      (five customers tie: RANK 1, DENSE_RANK 1)
+-- ...
+-- east  994   5964.00  6  2  6      (RANK jumps to 6, DENSE_RANK goes to 2)
+
+-- Quartiles of the amounts per region
+SELECT region, quartile, COUNT(*) AS n, MIN(amount) AS lo, MAX(amount) AS hi FROM (
+  SELECT region, amount, NTILE(4) OVER (PARTITION BY region ORDER BY amount, id) AS quartile
+  FROM orders) t
+GROUP BY region, quartile ORDER BY region, quartile;
+-- east 1 18750 0.20 25.00, east 2 18750 25.00 49.80, ...
+
+-- Relative position; 'NORTH' finds 'north' (utf8mb4_0900_ai_ci)
+SELECT customer, total, PERCENT_RANK() OVER w AS pr, CUME_DIST() OVER w AS cd
+FROM (SELECT customer, SUM(amount) AS total FROM orders
+      WHERE region = 'NORTH' GROUP BY customer) t
+WINDOW w AS (ORDER BY total) ORDER BY total, customer LIMIT 7;
+-- 0     0.00   0                     0.004
+-- ...
+-- 4     24.00  0.0040032025620496394 0.008
+```
+
+InnoDB gives the same rows. On a release build the first query takes
+0.03 s in DuckDB against 0.62 s on InnoDB, the second 0.22 s against
+3.46 s (300,000 rows, 2026-12-04).
+
+ROW_NUMBER and NTILE number the rows that tie in the window's ORDER BY in
+an order SQL leaves open: MySQL and DuckDB may number them differently.
+End the window's ORDER BY with a unique column (`customer`, `id` above)
+when the numbers must be repeatable.
+
+Not yet in DuckDB (they run on InnoDB): aggregates over a window (`SUM(x)
+OVER (...)`), LEAD / LAG, FIRST_VALUE / LAST_VALUE / NTH_VALUE; they are
+the next steps of DWL-09.
+
 ---
 
 ## 5. Changes: how DuckDB follows InnoDB
@@ -1430,7 +1486,7 @@ Common reasons:
 | `column_type_in_function:<name>` | A TIME, ENUM, SET, YEAR or BIT column inside a function the plugin does not translate for that type. |
 | `applier_behind` | The copy is not yet current for this connection's last commit (5 s wait expired). |
 | `not_loaded:<table>` | That table has no copy. |
-| `window`, `unsupported_item:...` | Window functions and other constructs not translated. |
+| `window_function:<name>`, `unsupported_item:...` | A window function not translated yet (aggregates over a window, LEAD / LAG, FIRST / LAST / NTH_VALUE) and other constructs. |
 
 ### 12.4 The applier is behind or stopped
 
@@ -1571,7 +1627,8 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 - Run analytic SELECTs in DuckDB with exactly InnoDB's results: filters,
   joins (inner, LEFT, RIGHT, semi and anti joins), subqueries (IN, EXISTS,
   scalar, correlated), derived tables, views, CTEs, UNION / INTERSECT /
-  EXCEPT, GROUP BY, HAVING, ORDER BY, LIMIT, COUNT / SUM / AVG / MIN / MAX
+  EXCEPT, GROUP BY, HAVING, ORDER BY, LIMIT, the ranking window functions
+  (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE: 4.9), COUNT / SUM / AVG / MIN / MAX
   (also DISTINCT), arithmetic and exact decimal division, CASE / IF /
   IFNULL / COALESCE / NULLIF, LIKE (every collation, MySQL's rules: 4.6), EXTRACT and date
   parts, DATE_ADD / DATE_SUB / INTERVAL arithmetic, DATEDIFF, TO_DAYS,
@@ -1598,7 +1655,8 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 ### Cannot (in this version)
 
 - Write to DuckDB directly: all writes go to InnoDB.
-- Offload everything: window functions, UPPER / LOWER, CAST of strings,
+- Offload everything: aggregates over a window, LEAD / LAG, FIRST /
+  LAST / NTH_VALUE, UPPER / LOWER, CAST of strings,
   DATE_FORMAT week codes (%U %u %V %v %X %x), SYSDATE(),
   UPPER / LOWER, functions on
   TIMESTAMP columns under a time zone with daylight saving, a grouped string in a join whose groups mix 'a' and

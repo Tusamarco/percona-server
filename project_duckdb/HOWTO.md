@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-57 tests (about 1.5 hours with a debug build); see
+58 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -650,7 +650,9 @@ otherwise it runs on InnoDB:
   CROSS, LEFT, RIGHT), `IN (SELECT ...)`, `EXISTS`, `NOT EXISTS`, `NOT IN`
   on non-nullable columns, derived tables, views, `WITH` (not recursive),
   scalar subqueries the server turns into joins, and UNION, INTERSECT,
-  EXCEPT (DISTINCT or ALL, nested, with ORDER BY / LIMIT). The columns of a
+  EXCEPT (DISTINCT or ALL, nested, with ORDER BY / LIMIT), the ranking
+  window functions (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST,
+  NTILE; DWL-09 1a). The columns of a
   set operation must not mix kinds (number with string, TIMESTAMP with
   DATETIME: refused). On `_ci` and PAD SPACE strings UNION DISTINCT,
   INTERSECT and EXCEPT (DISTINCT and ALL) compare the collation keys, as
@@ -920,6 +922,38 @@ collation's cannot hold (`locate_charset`).
 `x COLLATE c` is translated too (since 2026-12-04): the text of `x`, with
 `c` for what compares it (`name COLLATE utf8mb4_0900_as_cs = 'José'` is
 compared on MySQL's weights under `as_cs`).
+
+### Ranking window functions (since DWL-09 step 1a, 2026-12-04)
+
+ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and NTILE(n) run in
+DuckDB, each printed with its window inline from the window MySQL
+resolved (so named windows, `OVER w`, and inheritance, `OVER (w ORDER BY
+...)`, need nothing more). The window's keys are those of the query's
+GROUP BY and ORDER BY:
+
+- PARTITION BY: the collation key of each item (the weight column, MySQL's
+  weight computed in DuckDB, the PAD SPACE key), so `'Paris'`, `'paris'`
+  and `'Paris  '` are one partition under a `_ci` PAD SPACE collation;
+- ORDER BY: the sort key (weights for `_ci`, ENUM / SET by index), with
+  MySQL's NULL placement written out (`NULLS FIRST` ascending, `NULLS
+  LAST` descending). Peers (rows RANK, DENSE_RANK, PERCENT_RANK and
+  CUME_DIST count as equal) are the rows equal under the collation.
+
+They work over a GROUP BY result (`RANK() OVER (ORDER BY SUM(amount)
+DESC)`), in ORDER BY, and in a derived table filtered outside (`WHERE rn =
+1`). A frame clause on a ranking function is ignored, by MySQL and DuckDB
+alike. NTILE takes a positive integer constant or parameter, as MySQL
+requires (TUTORIAL.md section 4.9).
+
+Ties: ROW_NUMBER and NTILE number the rows that tie in the window's ORDER
+BY in an order SQL leaves undefined; MySQL and DuckDB may differ there,
+as two runs of either may. End the window's ORDER BY with a unique column
+when the numbers must be repeatable.
+
+Stays on InnoDB until the next steps (`window_function:<name>`):
+aggregates over a window (`SUM(x) OVER (...)`, step 1b), LEAD / LAG,
+FIRST_VALUE / LAST_VALUE / NTH_VALUE (1c). A JSON or spatial column in a
+window's PARTITION BY or ORDER BY: `json_or_geometry_in_window`.
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -1668,7 +1702,8 @@ such a CHAR value then misses them).
 - Offload covers the queries and constructs in section 6 (DWL#6 steps 6a
   to 6d, T1 to T3 step 3, weight strings, the types of section 6, the
   reviewed date, number and string functions); everything else runs on
-  InnoDB: window functions, ROLLUP, UPPER / LOWER, STR_TO_DATE, functions on
+  InnoDB: window functions other than ranking (aggregates over a window,
+  LEAD / LAG, FIRST / LAST / NTH_VALUE), ROLLUP, UPPER / LOWER, STR_TO_DATE, functions on
   TIMESTAMP columns under a time zone with daylight saving, CAST of
   strings, GROUP_CONCAT, LIKE and string functions
   on non-binary collations, a grouped string in a join whose groups mix
@@ -1695,7 +1730,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 57 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 58 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

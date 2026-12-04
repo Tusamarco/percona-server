@@ -1299,7 +1299,8 @@ SELECT @@session.duckdb_history_scope;                                    -- FUL
 SELECT COUNT(*) FROM hist;        -- EXPECTED ERROR 3877: ... requires DuckDB execution, but use_secondary_engine=OFF
 SET SESSION use_secondary_engine = ON;
 SELECT COUNT(*) FROM hist;        -- 100 (below the cost threshold, forced to DuckDB)
-SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist LIMIT 1;   -- EXPECTED ERROR 3877: ... window
+SELECT id, GET_LOCK('guard', 0) FROM hist LIMIT 1;           -- EXPECTED ERROR 3877: ... unsupported_function:get_lock
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist ORDER BY id LIMIT 1;   -- runs in DuckDB (since DWL#9 1a, 2026-12-04)
 INSERT INTO hcopy SELECT id, v FROM hist;                       -- EXPECTED ERROR 3877: ... only a SELECT can read it
 SELECT COUNT(*) FROM hcopy;                                     -- 0
 SELECT COUNT(*) FROM vh; CALL ph();                             -- 100, 100

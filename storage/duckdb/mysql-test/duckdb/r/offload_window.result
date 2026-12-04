@@ -1,0 +1,46 @@
+CREATE TABLE ws (id INT PRIMARY KEY, region VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+amount DECIMAL(10,2), d DATE, cat ENUM('z', 'a', 'm')) SECONDARY_ENGINE = duckdb;
+INSERT INTO ws VALUES
+(1, 'Paris', 10.00, '2024-01-03', 'a'), (2, 'paris', 20.00, '2024-01-01', 'z'),
+(3, 'PARIS', 20.00, '2024-01-02', 'm'), (4, 'Rome', 5.50, '2024-02-01', 'a'),
+(5, 'ROME', NULL, '2024-02-02', 'z'), (6, 'Lyon', 30.00, NULL, 'm'),
+(7, NULL, 20.00, '2024-03-01', NULL), (8, 'Lyon', 30.00, '2024-03-02', 'a'),
+(9, 'Rome', 5.50, '2024-01-15', 'm'), (10, NULL, NULL, NULL, 'z');
+ALTER TABLE ws SECONDARY_LOAD;
+# ROW_NUMBER, ties broken by id; partitions on the collation (Paris = paris)
+# SELECT id, ROW_NUMBER() OVER (ORDER BY amount, id) AS rn FROM ws ORDER BY id
+# SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY d, id) AS rn FROM ws ORDER BY id
+# SELECT id, ROW_NUMBER() OVER (ORDER BY amount DESC, id DESC) AS rn FROM ws ORDER BY id
+# RANK, DENSE_RANK with ties and NULLs (NULLs first ascending, last descending)
+# SELECT id, RANK() OVER (ORDER BY amount) AS r, DENSE_RANK() OVER (ORDER BY amount) AS dr FROM ws ORDER BY id
+# SELECT id, RANK() OVER (ORDER BY amount DESC) AS r, DENSE_RANK() OVER (ORDER BY d DESC) AS dr FROM ws ORDER BY id
+# SELECT id, RANK() OVER (ORDER BY region) AS r, DENSE_RANK() OVER (ORDER BY region DESC) AS dr FROM ws ORDER BY id
+# SELECT id, RANK() OVER (PARTITION BY region ORDER BY amount) AS r FROM ws ORDER BY id
+# SELECT id, RANK() OVER (ORDER BY cat) AS r, DENSE_RANK() OVER (PARTITION BY cat ORDER BY amount) AS dr FROM ws ORDER BY id
+# SELECT id, RANK() OVER () AS r, ROW_NUMBER() OVER (PARTITION BY id) AS rn FROM ws ORDER BY id
+# PERCENT_RANK, CUME_DIST
+# SELECT id, PERCENT_RANK() OVER (ORDER BY amount) AS pr, CUME_DIST() OVER (ORDER BY amount) AS cd FROM ws ORDER BY id
+# SELECT id, PERCENT_RANK() OVER (PARTITION BY region ORDER BY d) AS pr, CUME_DIST() OVER (PARTITION BY region ORDER BY d DESC) AS cd FROM ws ORDER BY id
+# NTILE
+# SELECT id, NTILE(3) OVER (ORDER BY id) AS t3, NTILE(4) OVER (PARTITION BY region ORDER BY id) AS t4 FROM ws ORDER BY id
+# SELECT id, NTILE(20) OVER (ORDER BY amount, id) AS t FROM ws ORDER BY id
+# Named windows and inheritance
+# SELECT id, RANK() OVER w AS r, DENSE_RANK() OVER w AS dr FROM ws WINDOW w AS (PARTITION BY region ORDER BY amount) ORDER BY id
+# SELECT id, ROW_NUMBER() OVER (w ORDER BY id) AS rn, RANK() OVER (w ORDER BY d) AS r FROM ws WINDOW w AS (PARTITION BY region) ORDER BY id
+# After GROUP BY, and in ORDER BY
+# SELECT cat, SUM(amount) AS s, RANK() OVER (ORDER BY SUM(amount) DESC) AS r FROM ws GROUP BY cat ORDER BY cat
+# SELECT cat, COUNT(*) AS n, DENSE_RANK() OVER (ORDER BY COUNT(*)) AS dr, ROW_NUMBER() OVER (ORDER BY cat) AS rn FROM ws GROUP BY cat ORDER BY cat
+# SELECT id FROM ws ORDER BY ROW_NUMBER() OVER (ORDER BY amount DESC, id)
+# SELECT id, rn FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY id) AS rn FROM ws) t WHERE rn = 1 ORDER BY id
+# PAD SPACE: 'Rome' and 'Rome  ' are one partition and peers
+CREATE TABLE wp (id INT PRIMARY KEY, c VARCHAR(10) COLLATE utf8mb4_general_ci,
+b VARCHAR(10) COLLATE utf8mb4_bin) SECONDARY_ENGINE = duckdb;
+INSERT INTO wp VALUES (1, 'Rome', 'b'), (2, 'Rome  ', 'b  '), (3, 'rome ', 'B'),
+(4, 'Oslo', 'a'), (5, '', ''), (6, ' ', NULL);
+ALTER TABLE wp SECONDARY_LOAD;
+# SELECT id, ROW_NUMBER() OVER (PARTITION BY c ORDER BY id) AS rn, RANK() OVER (ORDER BY c) AS r FROM wp ORDER BY id
+# SELECT id, DENSE_RANK() OVER (ORDER BY b DESC) AS dr, ROW_NUMBER() OVER (PARTITION BY b ORDER BY id) AS rn FROM wp ORDER BY id
+# A frame on a ranking function is ignored (MySQL notes it, DuckDB too)
+# SELECT id, RANK() OVER (ORDER BY c ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM wp ORDER BY id
+DROP TABLE wp;
+DROP TABLE ws;

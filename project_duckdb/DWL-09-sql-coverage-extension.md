@@ -25,7 +25,7 @@ InnoDB today.
 
 | # | Item | Priority | Phase | Notes |
 |---|---|---|---|---|
-| 1 | Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames | high | Beta | ordering and peers under MySQL collations (weight columns), NULL ordering, frame semantics |
+| 1 | Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames | high | Beta | ordering and peers under MySQL collations (weight columns), NULL ordering, frame semantics; **1a (ranking) done 2026-12-04** |
 | 2 | LIKE and string functions on `_ci` and other non-binary collations; GROUP BY a string expression, IN, DISTINCT / UNION DISTINCT on such strings | high | Beta | most schemas use `utf8mb4_0900_ai_ci`; may stay partial |
 | 3 | TIMESTAMPDIFF, STR_TO_DATE, multi-part interval units | high | Beta | MySQL rounding and invalid-date rules |
 | 4 | Functions on TIMESTAMP columns under named time zones with daylight saving | high | Beta | today UTC and fixed offsets only |
@@ -120,6 +120,145 @@ only the simple cases of the design note.
   ALL, chains of three, two columns, NULLs; under ANY values compared
   case-insensitively and row counts exactly, under STRICT byte for byte
   or refused).
+
+### Item 1: window functions (design note, 2026-12-04, agreed by Marco the same day)
+
+#### What MySQL supports (the scope: all of it)
+
+- Functions: ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST,
+  NTILE(n), LEAD / LAG(expr [, offset [, default]]), FIRST_VALUE,
+  LAST_VALUE, NTH_VALUE(expr, n) (FROM FIRST, RESPECT NULLS); the
+  aggregates over a window: COUNT, SUM, AVG, MIN, MAX, BIT_AND / OR / XOR,
+  STD / STDDEV / STDDEV_POP / STDDEV_SAMP, VARIANCE / VAR_POP / VAR_SAMP,
+  JSON_ARRAYAGG / JSON_OBJECTAGG (added 2026-12-04: missed in the first
+  version of this note; `Item_sum_json` accepts a window).
+- `OVER (PARTITION BY ... ORDER BY ... frame)`, named windows (`WINDOW w AS
+  (...)`) and inheritance (`OVER (w ORDER BY ...)`).
+- Frames: ROWS and RANGE, with UNBOUNDED PRECEDING / FOLLOWING, CURRENT
+  ROW, `N PRECEDING / FOLLOWING`, and for RANGE on a temporal ORDER BY
+  `INTERVAL ... PRECEDING / FOLLOWING`; the default frame of the standard
+  (with ORDER BY: RANGE from UNBOUNDED PRECEDING to CURRENT ROW, its
+  peers included; without: the whole partition).
+- Windows after GROUP BY (`SUM(SUM(x)) OVER (...)`, `RANK() OVER (ORDER BY
+  COUNT(*) DESC)`), in the select list and in ORDER BY.
+- MySQL itself refuses GROUPS frames, EXCLUDE, IGNORE NULLS, NTH_VALUE
+  FROM LAST, DISTINCT in a window aggregate (`ER_NOT_SUPPORTED_YET`), and
+  its grammar has no `FILTER (WHERE ...)`, no row pattern recognition
+  (`MATCH_RECOGNIZE`), no CORR / COVAR / REGR_* aggregates: none reaches
+  the plugin, and offering them would need a server core change (checked
+  in `sql/window.cc`, `sql/item_sum.cc`, 2026-12-04).
+
+DuckDB has every one of these functions and frames. JSON_ARRAYAGG /
+JSON_OBJECTAGG over a window wait for JSON (item 11): refused
+`window_function:json_arrayagg` / `json_objectagg` until then.
+
+#### Translation
+
+Today a block with windows is refused (`window`, `window_function`). The
+proposal: each window function printed with its window inline, from
+MySQL's resolved window (`Window::effective_partition_by()`,
+`effective_order_by()`, `frame()`, so named windows and inheritance come
+already resolved):
+
+```
+<function>(<args>) OVER (PARTITION BY <keys> ORDER BY <keys> <frame>)
+```
+
+- **PARTITION BY**: the collation key of each item, as GROUP BY (weight
+  columns, `mysql_weight()`, PAD SPACE keys, the value otherwise), so
+  `'Paris'` and `'paris'` are one partition under `_ci`.
+- **ORDER BY**: the keys of the query's ORDER BY (`order_key()`: weights
+  for `_ci`, the PAD SPACE sort key, ENUM by index), with MySQL's NULL
+  placement made explicit (`NULLS FIRST` ascending, `NULLS LAST`
+  descending). Peers (RANK, DENSE_RANK, RANGE frames, CUME_DIST) are rows
+  with equal keys, which is MySQL's notion of peers under the collation.
+- **Frame**: printed as MySQL resolved it (units, both borders, the
+  offsets as literals; `INTERVAL n unit` for RANGE on DATE / DATETIME /
+  TIMESTAMP, computed as MySQL does: TIMESTAMP in the session time zone,
+  like the other date functions).
+- **Aggregates over a window** reuse the aggregate translation (exact SUM /
+  AVG of DECIMAL with MySQL's scale, integer SUM as DECIMAL, the
+  `duckdb_offload_float_aggregates` rule for FLOAT / DOUBLE), each inner
+  aggregate call of that translation (`sum(...)`, `count(...)`) getting
+  the same `OVER (...)`.
+- **MIN / MAX of a `_ci` / PAD SPACE string over a window**: equal values
+  spelled differently tie; the value shown follows
+  `duckdb_grouped_spelling` (ANY: any spelling; STRICT: refused), as for
+  MIN / MAX in a join.
+- **LEAD / LAG with a default**: MySQL's result type comes from the
+  expression and the default together (`Item_lead_lag`: the aggregated
+  type of both). The default is converted as MySQL converts it, also when
+  it is of another kind (a string for a number, a date for a number), so
+  the result is InnoDB's (revised 2026-12-04 with Marco, coverage rule:
+  first version refused another kind). Any case found in 1c that cannot be
+  made exact is shown to Marco before it is refused.
+- **NTILE(n)**: n a positive integer constant or parameter, as MySQL
+  requires.
+- **Result types**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, COUNT as BIGINT
+  (UNSIGNED where MySQL declares it), PERCENT_RANK and CUME_DIST as
+  DOUBLE, read back as for the other expressions (`output_kind()`).
+
+#### Ties
+
+ROW_NUMBER, FIRST_VALUE, LAST_VALUE, NTH_VALUE, LEAD / LAG over rows that
+tie in the window's ORDER BY are not defined by SQL: MySQL's answer
+depends on its sort, DuckDB's on its own. Both are correct, as for the
+spelling of a group. The tests compare with an ORDER BY that has no ties
+(ending with the primary key), and check the tied case by values that do
+not depend on the order (counts, sums over the whole partition).
+
+#### Steps
+
+| Step | Content | Test |
+|---|---|---|
+| 1a | The window specification (PARTITION BY / ORDER BY keys, frames, named and inherited windows), ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE | `offload_window` |
+| 1b | Aggregates over a window (COUNT, SUM, AVG exact, MIN / MAX, BIT, STD / VARIANCE), windows after GROUP BY, in ORDER BY | `offload_window` |
+| 1c | LEAD / LAG, FIRST_VALUE, LAST_VALUE, NTH_VALUE, RANGE with INTERVAL | `offload_window` |
+
+Each against InnoDB on edge data (NULLs, `_ci` strings, DECIMAL, dates,
+TIMESTAMP in a session zone, ties), TPC-H unchanged, and the sysbench-tpcc
+analytic set extended with a few ranking queries.
+
+#### Decisions for Marco
+
+1. Windows printed inline from MySQL's resolved window (named windows and
+   inheritance need no separate handling).
+2. Ties in a window's ORDER BY: DuckDB's order among peers is accepted
+   (as undefined as MySQL's); tests use orders without ties.
+3. MIN / MAX of `_ci` strings over a window follow
+   `duckdb_grouped_spelling`.
+4. LEAD / LAG defaults of another type kind: converted with MySQL's type
+   rules (revised 2026-12-04; first version: refused).
+5. The order of steps 1a to 1c.
+
+### Step 1a as implemented (2026-12-04)
+
+- `aggregate()` hands every window function (`m_is_window_function`) to
+  `window_function()`; the block-level refusal `window` is gone.
+- `window_over()` prints `OVER (PARTITION BY ... ORDER BY ...)` from
+  `Window::effective_partition_by()` / `effective_order_by()`:
+  - PARTITION BY: `string_key()` for strings that are not RAW (weight
+    column, `mysql_weight()`, PAD SPACE key), the value otherwise;
+  - ORDER BY: `order_key()`, ENUM / SET by `enum_index()`, `ASC NULLS
+    FIRST` / `DESC NULLS LAST`;
+  - a JSON or spatial item: refused `json_or_geometry_in_window`.
+- `window_function()`: `row_number()`, `rank()`, `dense_rank()`,
+  `percent_rank()`, `cume_dist()` with the window; `ntile(n)` with n the
+  value of a positive integer constant or parameter (`ntile_argument`
+  otherwise); every other window function refused
+  `window_function:<name>` until 1b / 1c. The frame is not printed: the
+  ranking functions ignore it (MySQL and DuckDB).
+- Test `offload_window` (23 queries against InnoDB, all run in DuckDB).
+  `guard` used a window function as its example of a query DuckDB cannot
+  run under FULL: now `GET_LOCK()`, and the window query runs.
+- Measured on a release build, 300,000 rows (TUTORIAL 4.9): top two totals
+  per region with RANK / DENSE_RANK / ROW_NUMBER over a GROUP BY 0.03 s
+  (InnoDB 0.62 s); NTILE(4) per region 0.22 s (InnoDB 3.46 s).
+- Found while writing the tutorial, not caused by windows, still refused
+  (to cover under the coverage rule): `ROUND()` of a DOUBLE
+  (`round_of_double`, e.g. `ROUND(PERCENT_RANK() OVER w, 4)`), and an ENUM
+  column of a derived table in the outer ORDER BY
+  (`enum_order_outside_base_table`).
 
 ### duckdb_grouped_spelling (decided 2026-12-02)
 

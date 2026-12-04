@@ -1082,7 +1082,7 @@ bool Generator::block_sql(Query_block *qb, const std::vector<std::string> *names
   if (qb->active_options() & OPTION_FOUND_ROWS)
     return refuse("sql_calc_found_rows");
   if (qb->olap != UNSPECIFIED_OLAP_TYPE) return refuse("rollup");
-  if (qb->has_windows()) return refuse("window");
+  // Window functions: printed with their OVER clause (DWL#9 item 1).
   m_block->qb = qb;
   const bool drop_distinct = m_drop_distinct;  // this block only
   m_drop_distinct = false;

@@ -13,7 +13,8 @@ DWL#1 to DWL#8 are the POC. DWL#9 to DWL#23 (created 2026-11-28) are the
 work from POC to beta and to general availability, from the design
 document's "Production readiness", "SQL gaps by priority", "Phased plan"
 and "Open questions"; each says its target (Beta or GA), the target being
-a proposal to agree.
+a proposal to agree. DWL#24 (created 2026-12-04) came from a discussion
+with Marco on indexes in the DuckDB copies.
 
 | ID | Title | Status | Depends on |
 |---|---|---|---|
@@ -25,7 +26,7 @@ a proposal to agree.
 | [DWL#6](DWL-06-query-offload.md) | Query offload through the external executor | Done for the POC (2026-11-28); the remaining SQL coverage continues in DWL#9. 6a (single table, external executor, read your own writes) and 6b (expressions, PAD SPACE collations, TIMESTAMP constants) verified on the reference instance; 6c-1 (joins, semi/anti joins, derived tables, views, CTEs) and 6c-2 (UNION, INTERSECT, EXCEPT) verified on the reference instance; 6c-3 (subqueries) implemented, verified on a throwaway instance; types, DECIMAL overflow, LIKE, grouped CHAR, function review implemented, MTR tests; T1 parameters and variables, T2 DuckDB errors at the start of execution, JSON and spatial columns (2026-11-23); NOW() family, CAST / CONVERT, DATE_FORMAT, NOT EXISTS as anti join (2026-11-24), MTR tests; TPC-H 22 of 22 | DWL#3, DWL#4, DWL#5 |
 | [DWL#7](DWL-07-full-scope-guard.md) | FULL scope guard plugin | Implemented (duckdb_guard audit plugin), verified on a throwaway instance; MTR `guard` | DWL#6 |
 | [DWL#8](DWL-08-history-maintenance.md) | History maintenance: `duckdb_history_delete` and `duckdb_history_update` (loadable functions; local by default, replicated through the binary log on request) | Done (2026-11-29): `duckdb_history_delete`, `duckdb_history_update`, `duckdb_history_count`, undo per table, local and replicated mode (MTR `history_request_local`, `_update`, `_undo`, `_replicated`, `_rpl`); part of the POC | DWL#4, DWL#5, DWL#6, DWL#7 |
-| [DWL#9](DWL-09-sql-coverage-extension.md) | SQL coverage extension: window functions, `_ci` LIKE, TIMESTAMPDIFF / STR_TO_DATE, named time zones, ROLLUP, GROUP_CONCAT, CAST rest, ... | Planned — target Beta (high priority), GA (rest) | DWL#6 |
+| [DWL#9](DWL-09-sql-coverage-extension.md) | SQL coverage extension: window functions, `_ci` LIKE, TIMESTAMPDIFF / STR_TO_DATE, named time zones, ROLLUP, GROUP_CONCAT, CAST rest, ... | In progress (branch `duckdb-beta-dwl9`) — target Beta (high priority), GA (rest). Done: item 2 (`_ci` LIKE, string expressions, DISTINCT / set operations, LOCATE; 2026-12-01 to 12-04), item 13 (dependent GROUP BY columns, 2026-12-02), item 1 step 1a (ranking window functions, 2026-12-04) | DWL#6 |
 | [DWL#10](DWL-10-crash-safety-consistency.md) | Crash safety and consistency check | Planned — target Beta (must-have) | DWL#3, DWL#4, DWL#8 |
 | [DWL#11](DWL-11-apply-throughput-ddl-refresh.md) | Apply throughput, lag targets and refresh after DDL (non-blocking, incremental) | Planned — target Beta (must-have) | DWL#4 |
 | [DWL#12](DWL-12-resource-governance.md) | Resource governance: per-query memory, short queries behind heavy ones, container-aware CPUs | Planned — target Beta (must-have) | DWL#2, DWL#6 |
@@ -40,6 +41,7 @@ a proposal to agree.
 | [DWL#21](DWL-21-packaging.md) | Packaging: packages, container image, size, ICU | Planned — target GA | DWL#1, DWL#16 |
 | [DWL#22](DWL-22-upgrade-policy.md) | Upgrade policy: repository version, DuckDB upgrades, server upgrades | Planned — target GA | DWL#1, DWL#2 |
 | [DWL#23](DWL-23-operations-guide.md) | Operations guide: sizing, monitoring, runbooks | Planned — target GA | all |
+| [DWL#24](DWL-24-data-layout-and-indexes.md) | Data layout and indexes: zone maps with clustering, DuckDB ART indexes, predicate rewrite into ranges; internal cases (applier, load, history) and user cases (time windows, needle lookups, star joins) | Planned (created 2026-12-04) — target Beta; measurement spike after DWL#9 | DWL#3, DWL#4, DWL#9, DWL#11, DWL#12, DWL#13 |
 
 Done 2026-11-15/16: replica test (test plan section 18, with the guard and
 super_read_only fixes), `INFORMATION_SCHEMA.DUCKDB_TABLES` (the registry as a

@@ -13,7 +13,7 @@ memory and concurrency bugs a manual run misses.
 
 ### CURRENT STATE
 
-MTR suite `duckdb` (57 tests) and unit tests (43) are run by hand before
+MTR suite `duckdb` (58 tests) and unit tests (43) are run by hand before
 each commit; the build uses clang 21 (debug and RelWithDebInfo). No CI,
 no sanitizer runs (`WITH_DUCKDB` refuses `WITH_MSAN`), no random query
 testing.

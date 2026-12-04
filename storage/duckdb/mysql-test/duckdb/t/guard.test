@@ -31,8 +31,10 @@ SET SESSION use_secondary_engine = OFF, duckdb_history_scope = FULL;
 SELECT COUNT(*) FROM hist;
 SET SESSION use_secondary_engine = ON;
 SELECT COUNT(*) FROM hist;
+# A query DuckDB cannot run is refused, not sent to InnoDB
 --error ER_SECONDARY_ENGINE_PLUGIN
-SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist LIMIT 1;
+SELECT id, GET_LOCK('guard', 0) FROM hist LIMIT 1;
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM hist ORDER BY id LIMIT 1;
 --error ER_SECONDARY_ENGINE_PLUGIN
 INSERT INTO hcopy SELECT id, v FROM hist;
 SELECT COUNT(*) FROM hcopy;
