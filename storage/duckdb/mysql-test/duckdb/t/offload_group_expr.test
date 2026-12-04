@@ -18,6 +18,10 @@
 # rtrim(), the value shown checked per group; a group holding 'ab' and 'ab '
 # is refused (MySQL shows the first row's).
 --source ../include/have_duckdb.inc
+# Byte-for-byte comparisons with InnoDB, refusals of groups with several
+# spellings: duckdb_grouped_spelling = STRICT (the default ANY, any spelling
+# of the group, is tested in offload_grouped_spelling).
+SET SESSION duckdb_grouped_spelling = STRICT;
 CREATE TABLE ge (id INT PRIMARY KEY, phone CHAR(15) CHARACTER SET latin1 COLLATE latin1_bin,
   s VARCHAR(10) COLLATE utf8mb4_bin, l VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_bin, amt DECIMAL(8,2))
   SECONDARY_ENGINE = duckdb;

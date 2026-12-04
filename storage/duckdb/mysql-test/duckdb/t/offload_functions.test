@@ -19,6 +19,10 @@
 # SUBSTRING, LEFT, RIGHT, CONCAT, CONCAT_WS, TRIM, REPLACE, REVERSE, LPAD,
 # RPAD, INSTR, LOCATE) with edge values; the refused ones.
 --source ../include/have_duckdb.inc
+# Byte-for-byte comparisons with InnoDB, refusals of groups with several
+# spellings: duckdb_grouped_spelling = STRICT (the default ANY, any spelling
+# of the group, is tested in offload_grouped_spelling).
+SET SESSION duckdb_grouped_spelling = STRICT;
 SET NAMES utf8mb4;
 --source ../include/tables_fx.inc
 

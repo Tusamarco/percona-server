@@ -1,3 +1,4 @@
+SET SESSION duckdb_grouped_spelling = STRICT;
 CREATE TABLE ge (id INT PRIMARY KEY, phone CHAR(15) CHARACTER SET latin1 COLLATE latin1_bin,
 s VARCHAR(10) COLLATE utf8mb4_bin, l VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_bin, amt DECIMAL(8,2))
 SECONDARY_ENGINE = duckdb;

@@ -1,3 +1,4 @@
+SET SESSION duckdb_grouped_spelling = STRICT;
 # GROUP BY a string expression under the connection's _ci collation:
 # offloaded since DWL#9 2b (mysql_weight())
 # SELECT CASE WHEN qty < 0 THEN 'neg' ELSE 'pos' END AS k, COUNT(*) FROM p6 GROUP BY k ORDER BY k

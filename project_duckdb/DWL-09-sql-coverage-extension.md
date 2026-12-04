@@ -37,9 +37,62 @@ InnoDB today.
 | 10 | UPPER / LOWER, ASCII, REGEXP, WEEK, SOUNDEX, FORMAT | low | GA | case mapping and regex engines differ |
 | 11 | Recursive CTEs, JSON_TABLE, JSON and spatial functions | low | GA | |
 | 12 | Unsigned subtraction, EXP / POW overflow errors, RAND | low | GA | MySQL raises errors DuckDB does not |
+| 13 | Columns functionally dependent on the GROUP BY columns, shown without an aggregate (`GROUP BY w_id` showing `w_ytd`) | high | Beta | **done 2026-12-02**: found by the sysbench-tpcc duckdb_check (TPC-C checks 8 and 9 were refused with a DuckDB binder error) |
 
 Each item: translated exactly or refused with a reason; the offload
 reason list, the SQL coverage tracker and HOWTO section 6 updated.
+
+### duckdb_grouped_spelling (decided 2026-12-02)
+
+A grouped `_ci` or PAD SPACE string whose group holds values equal under
+the collation but spelled differently (`'Paris'`, `'paris'`) has no
+defined value in MySQL either: it shows the first row it meets, which
+depends on its plan. Until now the plugin refused such queries (InnoDB
+answered), to stay byte for byte equal to InnoDB. Marco's decision: serve
+as much as possible from DuckDB, with user control, when the meaning does
+not change. The session variable `duckdb_grouped_spelling` (also a
+`SET_VAR` hint):
+
+- `ANY` (default): `any_value()` of the group: one of its spellings, the
+  same value for the collation. Covers a grouped column in a join
+  (`grouped_value()`), a grouped string expression
+  (`grouped_expression()`), a column dependent on GROUP BY (item 13), MIN /
+  MAX of such strings in a join (`arg_min` / `arg_max` on the key, any
+  spelling among equal keys; refused before as `padded_min_max_in_join`).
+  No in-query check, so no first run during optimization either.
+- `STRICT`: the rule before: a group with more than one spelling sends the
+  query to InnoDB (`grouped_string_value_in_join`,
+  `padded_min_max_in_join`). For byte-for-byte comparisons: the
+  sysbench-tpcc `duckdb_check` and the MTR tests that compare bytes set
+  it.
+
+Exact in both modes, unchanged: the primary key in GROUP BY, a CHAR
+column under a binary collation, one table (the smallest primary key).
+The same variable will decide SELECT DISTINCT and UNION / INTERSECT /
+EXCEPT on such strings (2c). MTR `offload_grouped_spelling` (both modes,
+the hint; ANY compared with InnoDB case-insensitively, with
+`duckdb_compare_ci.inc`).
+
+### Item 13 as implemented (2026-12-02)
+
+Under `ONLY_FULL_GROUP_BY` (MySQL's default) a column that is neither
+grouped nor aggregated is accepted only when MySQL proves it functionally
+dependent on the GROUP BY columns (a primary key, an equality): it has one
+value per group. DuckDB has no such rule and refused the SQL at prepare
+(`Binder Error: column "w_ytd" must appear in the GROUP BY clause`), so
+InnoDB answered. Now `Generator::expr()` (`duckdb_offload_blocks.cc`)
+prints such a column, in the select list, HAVING or ORDER BY of a grouped
+block, as `any_value(col)`: exact, since the group holds one value. A
+`_ci` or PAD SPACE string can be dependent through an equality under the
+collation and still be spelled differently in a group: it follows the
+grouped string rule (`grouped_value()`: one spelling per group, checked in
+the query, otherwise InnoDB answers; with `duckdb_grouped_spelling = ANY`,
+any spelling). Without `ONLY_FULL_GROUP_BY` MySQL
+shows some row's value: refused, `ungrouped_column:<name>`. MTR
+`offload_group_dependent` (TPC-C checks 8 and 9 as sysbench-tpcc runs
+them, dependence through a primary key and through an equality, select
+list / HAVING / ORDER BY, a `_ci` string with one and with two spellings,
+the mode without `ONLY_FULL_GROUP_BY`).
 
 ## Dependent Tasks
 
@@ -141,7 +194,9 @@ exact by construction, since it is the same code InnoDB's queries use.
 #### DISTINCT and set operations
 
 `SELECT DISTINCT name` under `_ci` returns one spelling per group of equal
-values ('Rome', 'ROME'): MySQL shows the first row it meets. We reuse the
+values ('Rome', 'ROME'): MySQL shows the first row it meets. (Since
+2026-12-02 `duckdb_grouped_spelling` decides, as for GROUP BY: ANY shows
+any spelling; the rule below is STRICT's.) We reuse the
 rule GROUP BY already follows (`Generator::grouped_value()`): DISTINCT is
 written as GROUP BY the weight, and the value shown is the one of the
 smallest primary key on one table, or, in a join, the group's only

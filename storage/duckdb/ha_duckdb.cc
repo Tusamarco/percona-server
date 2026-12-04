@@ -97,6 +97,10 @@ TYPELIB decimal_overflow_typelib = {3, "", decimal_overflow_names, nullptr};
 // duckdb_offload_float_aggregates (2026-11-18): SUM / AVG of FLOAT, DOUBLE.
 const char *float_aggregates_names[] = {"REFUSE", "APPROXIMATE", nullptr};
 TYPELIB float_aggregates_typelib = {2, "", float_aggregates_names, nullptr};
+// duckdb_grouped_spelling (DWL#9, 2026-12-02): which spelling of values equal
+// under the collation a grouped string shows.
+const char *grouped_spelling_names[] = {"STRICT", "ANY", nullptr};
+TYPELIB grouped_spelling_typelib = {2, "", grouped_spelling_names, nullptr};
 // DWL#5: the dynamic privilege needed for duckdb_history_scope=FULL.
 constexpr char kHistoryReaderPrivilege[] = "DUCKDB_HISTORY_READER";
 SERVICE_TYPE(dynamic_privilege_register) *privilege_service = nullptr;
@@ -644,6 +648,19 @@ MYSQL_THDVAR_ULONGLONG(ddl_wait_refresh_timeout,
                        "0 means until the refresh is done.",
                        nullptr, nullptr, 0, 0, 31536000, 0);
 
+MYSQL_THDVAR_ENUM(grouped_spelling,
+                  PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_HINTUPDATEABLE,
+                  "A grouped _ci or PAD SPACE string (a column in a join, an "
+                  "expression, a column dependent on GROUP BY, MIN / MAX in a "
+                  "join) whose group holds values equal under the collation "
+                  "but spelled differently ('Paris', 'paris'): MySQL shows "
+                  "the first one it meets, which depends on its plan. ANY "
+                  "(default): DuckDB shows one of them, equal in meaning, "
+                  "maybe not byte for byte InnoDB's. STRICT: such queries "
+                  "run on InnoDB (under duckdb_history_scope=FULL they fail). "
+                  "Also a SET_VAR hint.",
+                  nullptr, nullptr, 1, &grouped_spelling_typelib);
+
 MYSQL_THDVAR_ENUM(offload_float_aggregates,
                   PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_HINTUPDATEABLE,
                   "SUM and AVG of FLOAT and DOUBLE values: DuckDB adds them "
@@ -767,6 +784,7 @@ SYS_VAR *duckdb_system_variables[] = {MYSQL_SYSVAR(enable),
                                       MYSQL_SYSVAR(history_scope),
                                       MYSQL_SYSVAR(offload_wait_applied),
                                       MYSQL_SYSVAR(offload_wait_timeout_ms),
+                                      MYSQL_SYSVAR(grouped_spelling),
                                       MYSQL_SYSVAR(offload_float_aggregates),
                                       MYSQL_SYSVAR(ddl_wait_refresh),
                                       MYSQL_SYSVAR(ddl_wait_refresh_timeout),
@@ -1409,6 +1427,12 @@ unsigned long long ddl_wait_refresh_timeout(THD *thd) {
 
 unsigned long long offload_wait_timeout_ms(THD *thd) {
   return thd != nullptr ? THDVAR(thd, offload_wait_timeout_ms) : 5000;
+}
+
+GroupedSpelling grouped_spelling(THD *thd) {
+  return thd != nullptr ? static_cast<GroupedSpelling>(
+                              THDVAR(thd, grouped_spelling))
+                        : GroupedSpelling::ANY;
 }
 
 FloatAggregates float_aggregates(THD *thd) {

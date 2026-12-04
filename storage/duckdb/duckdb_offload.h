@@ -73,6 +73,12 @@ unsigned long long offload_wait_timeout_ms(THD *thd);
 enum class FloatAggregates : unsigned long { REFUSE = 0, APPROXIMATE = 1 };
 FloatAggregates float_aggregates(THD *thd);
 
+/** duckdb_grouped_spelling (ha_duckdb.cc): a grouped string whose group
+    holds spellings equal under the collation. STRICT: refused (InnoDB
+    shows the first row it meets). ANY: any of them (DWL#9, 2026-12-02). */
+enum class GroupedSpelling : unsigned long { STRICT = 0, ANY = 1 };
+GroupedSpelling grouped_spelling(THD *thd);
+
 /** duckdb_offload_min_rows of the session (ha_duckdb.cc). */
 unsigned long long offload_min_rows(THD *thd);
 

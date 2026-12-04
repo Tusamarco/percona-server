@@ -153,6 +153,11 @@ bool Generator::grouped_expression(Item *item, std::string *out) {
   } leave{m_block->agg_depth};
   std::string e;
   if (expr(item, &e)) return true;
+  // duckdb_grouped_spelling = ANY: any spelling of the group (DWL#9).
+  if (grouped_spelling(m_thd) == GroupedSpelling::ANY) {
+    *out = "any_value(" + e + ")";
+    return false;
+  }
   m_grouped_check = true;
   *out = "CASE WHEN count(DISTINCT " + e + ") > 1 THEN error('" +
          kGroupedAmbiguous + "') ELSE any_value(" + e + ") END";
@@ -234,6 +239,24 @@ bool Generator::expr(Item *item, std::string *out) {
         group_pad = group_pad || g == f->field;
       if (m_block->post_group && m_block->agg_depth == 0 && group_pad)
         return grouped_value(f->field, ti, col, out);
+      // A column neither grouped nor in an aggregate, in the select list,
+      // HAVING or ORDER BY of a grouped block (TPC-C: GROUP BY w_id, showing
+      // w_ytd). Under ONLY_FULL_GROUP_BY MySQL accepted it because it is
+      // functionally dependent on the GROUP BY columns (a primary key, an
+      // equality): one value per group, which DuckDB wants as any_value().
+      // A _ci or PAD SPACE string may still be spelled differently in a
+      // group (dependent through an equality under the collation): the
+      // grouped string rule (grouped_value()). Without ONLY_FULL_GROUP_BY
+      // MySQL shows the first row's value: refused (DWL#9, 2026-12-02).
+      if (m_block->post_group && m_block->agg_depth == 0 &&
+          m_block->grouped.count(f->field) == 0) {
+        if ((m_thd->variables.sql_mode & MODE_ONLY_FULL_GROUP_BY) == 0)
+          return refuse(std::string("ungrouped_column:") + f->field_name);
+        if (is_string(item) && str_mode(item) != StrMode::RAW)
+          return grouped_value(f->field, ti, col, out);
+        *out = "any_value(" + col + ")";
+        return false;
+      }
       *out = col;
       return false;
     }

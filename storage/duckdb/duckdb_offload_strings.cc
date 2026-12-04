@@ -328,8 +328,14 @@ bool Generator::grouped_value(const Field *field, const TableInfo &ti,
     return false;
   }
   // A join: InnoDB shows the value of the first row of the group in its
-  // join order, which we cannot reproduce. When the group holds a single
-  // stored value (no 'done' next to 'done ' or 'Done'), there is no choice
+  // join order, which we cannot reproduce. duckdb_grouped_spelling = ANY
+  // (default, DWL#9 2026-12-02): any spelling of the group, equal under the
+  // collation. STRICT: the check below.
+  if (grouped_spelling(m_thd) == GroupedSpelling::ANY) {
+    *out = "any_value(" + col + ")";
+    return false;
+  }
+  // STRICT: when the group holds a single stored value (no 'done' next to 'done ' or 'Done'), there is no choice
   // and any row's value is InnoDB's. We check that per group, in the query
   // itself (same snapshot as the result): otherwise the marker error
   // stops it. Such statements run first, during optimization; the marker

@@ -69,7 +69,7 @@ cd ../percona-server-9.7-build/mysql-test
 MTR_SHUTDOWN_TIMEOUT=120 ./mtr --suite=/opt/mysql_source/percona-server/storage/duckdb/mysql-test/duckdb --parallel=2
 ```
 
-53 tests (about 1.5 hours with a debug build); see
+55 tests (about 1.5 hours with a debug build); see
 `storage/duckdb/mysql-test/duckdb/README.md`.
 
 ### Results and checks
@@ -402,8 +402,12 @@ How string comparisons follow the MySQL collation in DuckDB:
 
 A value shown from a group (`GROUP BY name` under `_ci`) can be any of the
 values the collation calls equal (`'José'`, `'jose'`): MySQL shows the
-first row's. DuckDB checks each group of the result and the query is
-refused when a group holds more than one stored spelling (section 6).
+first row it meets, which depends on its plan. With
+`duckdb_grouped_spelling = ANY` (the default, since 2026-12-02) DuckDB
+shows one of them: the same value for the collation, maybe not the same
+bytes as InnoDB. With `STRICT` DuckDB checks each group of the result and
+the query runs on InnoDB when a group holds more than one stored spelling
+(section 6).
 
 ### Without history (classic copy)
 
@@ -679,7 +683,9 @@ otherwise it runs on InnoDB:
   (refused because DuckDB differs: UPPER, LOWER, ASCII, EXP, POW,
   EXTRACT(WEEK)); COUNT, COUNT
   (DISTINCT), SUM, AVG (also DISTINCT), MIN, MAX; DISTINCT, GROUP BY, HAVING,
-  ORDER BY, LIMIT, OFFSET;
+  ORDER BY, LIMIT, OFFSET; under `ONLY_FULL_GROUP_BY` (the default), columns
+  that depend on the GROUP BY columns shown without an aggregate (`GROUP
+  BY w_id` showing `w_ytd`; without the mode: InnoDB, `ungrouped_column`);
 - string comparisons, joins, GROUP BY, ORDER BY, COUNT(DISTINCT) and
   MIN/MAX follow the column's collation for every collation (`_bin`
   directly, `_ci`, `_as_cs`, `general_ci`, latin1 ... through the weight
@@ -692,15 +698,19 @@ otherwise it runs on InnoDB:
   in DuckDB (DWL-09 2b). Not offloaded on non-`_bin` strings: SELECT
   DISTINCT, UNION DISTINCT / INTERSECT / EXCEPT, IN subqueries mixing two
   collations, and UPPER / LOWER (not translated). A grouped string
-  column shown in a join (`_ci` or PAD SPACE) is offloaded when each group
-  of the result holds a single stored value (checked in the query, the
-  statement runs first); a group with `'done'` and `'done '`, or `'Done'`
-  and `'done'`, makes the query run on InnoDB, whose value depends on its
-  join order (with the table's primary key in GROUP BY, as `GROUP BY s.id,
-  s.name`, it is always offloaded) (a CHAR column under a binary
-  collation is exact and offloaded: its equal values are identical); MIN/MAX of such strings in a
-  join likewise. SELECT DISTINCT of `utf8mb4_bin`/`utf8mb3_bin` columns is
-  refused;
+  column shown in a join (`_ci` or PAD SPACE), a grouped string
+  expression, MIN / MAX of such strings in a join: a group may hold
+  values equal under the collation but spelled differently (`'Done'`,
+  `'done'`, `'done '`), and MySQL shows the first one it meets, which
+  depends on its join order. `duckdb_grouped_spelling` decides: `ANY`
+  (default) offloads them and shows one of the spellings (the same value
+  for the collation); `STRICT` offloads them only when each group of the
+  result holds a single stored value (checked in the query, the statement
+  runs first), otherwise InnoDB answers. Always exact, in both modes: the
+  table's primary key in GROUP BY (`GROUP BY s.id, s.name`), a CHAR column
+  under a binary collation (its equal values are identical), MIN / MAX on
+  one table (the tie broken on the primary key). SELECT DISTINCT of
+  `utf8mb4_bin`/`utf8mb3_bin` columns is refused;
 - not translated, so answered by InnoDB: unsigned arithmetic that could
   leave 0..2^64-1 (subtraction, possible overflow), functions outside
   the reviewed list above (UPPER / LOWER, STR_TO_DATE, CAST of a string
@@ -829,10 +839,11 @@ So these run in DuckDB with InnoDB's result (TUTORIAL.md section 4.7):
 - ORDER BY an expression, MIN / MAX of an expression (one table: ties
   between equal values are broken by the primary key, as InnoDB's scan
   meets them);
-- GROUP BY an expression; the grouped value itself is shown only when
-  each group holds a single spelling, checked in the query (otherwise
-  InnoDB answers: MySQL shows the first spelling it meets, which depends
-  on its plan);
+- GROUP BY an expression; the grouped value shown is one of the
+  group's spellings (`duckdb_grouped_spelling = ANY`, the default), or
+  with `STRICT` only when each group holds a single spelling, checked in
+  the query (otherwise InnoDB answers: MySQL shows the first spelling it
+  meets, which depends on its plan);
 - simple CASE (`CASE city WHEN 'malaga' THEN ...`), compared as `=`;
 - `x IN (SELECT y ...)` and NOT IN, with x and y under the same
   collation (NULLs as MySQL).
@@ -848,10 +859,10 @@ Stays on InnoDB (with FORCED, an error with the reason):
 
 | Reason | When |
 |---|---|
-| `grouped_string_value_in_join` | a grouped value shown (column in a join, or expression) whose group holds several spellings equal under the collation (`'Mál'`, `'Mal'`, `'MÁL'`) |
+| `grouped_string_value_in_join` | with `duckdb_grouped_spelling = STRICT`: a grouped value shown (column in a join, or expression) whose group holds several spellings equal under the collation (`'Mál'`, `'Mal'`, `'MÁL'`) |
 | `in_subquery_collation` | `x IN (SELECT y ...)` with x and y under different collations |
 | `weight_expression_charset` | an expression compared under a collation of another character set that cannot hold every character (not utf8mb4) |
-| `padded_min_max_in_join` | MIN / MAX of a `_ci` or PAD SPACE string in a join (which equal value comes first depends on the join order) |
+| `padded_min_max_in_join` | with `duckdb_grouped_spelling = STRICT`: MIN / MAX of a `_ci` or PAD SPACE string in a join (which equal value comes first depends on the join order) |
 
 Cost: computing the weight row by row costs more than reading a stored
 weight column, but stays well ahead of InnoDB. Measured on 10 million
@@ -1517,6 +1528,7 @@ Test helpers (progress you can watch, clean stop): `duckdb_test_helpers.sql`.
 | `duckdb_offload_wait_timeout_ms` | session, global, `SET_VAR` | yes | 5000 | 0 - 3600000 | How long that wait lasts, in milliseconds. |
 | `duckdb_ddl_wait_refresh` | session, global, `SET_VAR` | yes | ON | ON, OFF | After a DDL on a table with a copy, the session's next statement waits until the applier has refreshed the copy (section 9), showing the progress in SHOW PROCESSLIST and Performance Schema. |
 | `duckdb_ddl_wait_refresh_timeout` | session, global, `SET_VAR` | yes | 0 | 0 - 31536000 | Longest wait of `duckdb_ddl_wait_refresh`, in seconds; 0 = until the refresh is done. |
+| `duckdb_grouped_spelling` | session, global, `SET_VAR` | yes | ANY | ANY, STRICT | A grouped `_ci` or PAD SPACE string (a column in a join, an expression, a column dependent on GROUP BY, MIN / MAX in a join) whose group holds values equal under the collation but spelled differently (`'Paris'`, `'paris'`): MySQL shows the first one it meets, which depends on its plan. ANY: DuckDB shows one of them (the same value for the collation, maybe not InnoDB's bytes). STRICT: such queries run on InnoDB (under FULL scope they fail); for byte-for-byte comparisons with InnoDB. Since 2026-12-02 (DWL-09). |
 | `duckdb_offload_float_aggregates` | session, global, `SET_VAR` | yes | APPROXIMATE | APPROXIMATE, REFUSE | SUM and AVG of FLOAT / DOUBLE: DuckDB adds in parallel in no fixed order, so the last digits can differ from InnoDB and between runs. APPROXIMATE runs them in DuckDB; REFUSE runs such queries on InnoDB (under FULL scope they fail). |
 | `duckdb_history_check_only` | session | yes | OFF | ON, OFF | SECONDARY_LOAD of a history table only checks that it can take over a history copy (adopt, reattach, resync) and always ends with an error giving the result. |
 | `duckdb_history_undo_max_retention_days` | global | yes | 1 | 1 - 3650 | Upper limit of the `history_undo_days` attribute (section 3, 8): an explicit SECONDARY_LOAD above it is refused, through DDL the value is capped. |
@@ -1637,7 +1649,7 @@ such a CHAR value then misses them).
   deleted rows at checkpoints.
 - A refresh after DDL reloads the whole table and pauses the applier for all
   tables while it runs.
-- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 53 tests) covers the
+- The MTR suite (`storage/duckdb/mysql-test/duckdb`, 55 tests) covers the
   features; restarts with special options, replica, semi-sync, relocation
   and performance stay in `manual-test-plan.md`.
 - Replicas: tested with a source without the plugin (section 2, Replicas).

@@ -1,0 +1,45 @@
+CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL,
+country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL) SECONDARY_ENGINE = duckdb;
+CREATE TABLE visit (id INT PRIMARY KEY, city_id INT NOT NULL, place VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+n INT NOT NULL) SECONDARY_ENGINE = duckdb;
+INSERT INTO city VALUES (1, 'Paris', 'France'), (2, 'paris', 'FRANCE'), (3, 'PARIS', 'france'),
+(4, 'Rome', 'Italy'), (5, 'ROME', 'italy'), (6, 'Lyon', 'France');
+INSERT INTO visit VALUES (1, 1, 'Louvre', 3), (2, 2, 'louvre', 5), (3, 3, 'Orsay', 2),
+(4, 4, 'Forum', 7), (5, 5, 'FORUM', 1), (6, 6, 'Fourviere', 4), (7, 1, NULL, 1);
+ALTER TABLE city SECONDARY_LOAD;
+ALTER TABLE visit SECONDARY_LOAD;
+SELECT @@SESSION.duckdb_grouped_spelling AS default_value;
+default_value
+ANY
+# ANY (default): offloaded, equal to InnoDB up to the spelling
+# SELECT c.name, COUNT(*), SUM(v.n) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.name ORDER BY 2, 3
+# SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+# SELECT a.name, b.name, COUNT(*) FROM city a JOIN city b ON b.name = a.name GROUP BY a.name ORDER BY 3
+# SELECT c.country, MIN(v.place), MAX(v.place) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.country ORDER BY 2
+# STRICT: the same queries run on InnoDB
+SET SESSION duckdb_grouped_spelling = STRICT;
+# SELECT c.name, COUNT(*), SUM(v.n) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.name ORDER BY 2, 3
+SET SESSION use_secondary_engine = FORCED;
+SELECT c.name, COUNT(*), SUM(v.n) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.name ORDER BY 2, 3;
+Got one of the listed errors
+# SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+SET SESSION use_secondary_engine = FORCED;
+SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2;
+Got one of the listed errors
+# SELECT a.name, b.name, COUNT(*) FROM city a JOIN city b ON b.name = a.name GROUP BY a.name ORDER BY 3
+SET SESSION use_secondary_engine = FORCED;
+SELECT a.name, b.name, COUNT(*) FROM city a JOIN city b ON b.name = a.name GROUP BY a.name ORDER BY 3;
+Got one of the listed errors
+# SELECT c.country, MIN(v.place), MAX(v.place) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.country ORDER BY 2
+SET SESSION use_secondary_engine = FORCED;
+SELECT c.country, MIN(v.place), MAX(v.place) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.country ORDER BY 2;
+Got one of the listed errors
+# STRICT still offloads groups with a single spelling (Lyon)
+# SELECT c.name, COUNT(*) FROM city c JOIN visit v ON v.city_id = c.id WHERE c.id = 6 GROUP BY c.name
+SET SESSION duckdb_grouped_spelling = DEFAULT;
+# The SET_VAR hint
+# SELECT /*+ SET_VAR(duckdb_grouped_spelling = STRICT) */ CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+SET SESSION use_secondary_engine = FORCED;
+SELECT /*+ SET_VAR(duckdb_grouped_spelling = STRICT) */ CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2;
+Got one of the listed errors
+DROP TABLE city, visit;

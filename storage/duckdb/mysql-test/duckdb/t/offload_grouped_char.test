@@ -19,6 +19,10 @@
 # VARCHAR and non-binary collations stay refused; PAD_CHAR_TO_FULL_LENGTH
 # refuses offload.
 --source ../include/have_duckdb.inc
+# Byte-for-byte comparisons with InnoDB, refusals of groups with several
+# spellings: duckdb_grouped_spelling = STRICT (the default ANY, any spelling
+# of the group, is tested in offload_grouped_spelling).
+SET SESSION duckdb_grouped_spelling = STRICT;
 CREATE TABLE d (id INT PRIMARY KEY, cb CHAR(10) CHARACTER SET latin1 COLLATE latin1_bin, cu CHAR(10) COLLATE utf8mb4_bin,
   vb VARCHAR(10) COLLATE utf8mb4_bin, cc CHAR(10) COLLATE utf8mb4_0900_ai_ci) SECONDARY_ENGINE = duckdb;
 CREATE TABLE f (id INT PRIMARY KEY, did INT, amt INT) SECONDARY_ENGINE = duckdb;

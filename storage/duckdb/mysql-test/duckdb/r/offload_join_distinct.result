@@ -1,3 +1,4 @@
+SET SESSION duckdb_grouped_spelling = STRICT;
 CREATE TABLE wo (id BIGINT UNSIGNED PRIMARY KEY, date_created_gmt DATETIME, status VARCHAR(20) COLLATE utf8mb4_bin,
 total DECIMAL(10,2)) SECONDARY_ENGINE = duckdb;
 CREATE TABLE wa (id BIGINT UNSIGNED PRIMARY KEY, order_id BIGINT UNSIGNED, address_type VARCHAR(20) COLLATE utf8mb4_bin,

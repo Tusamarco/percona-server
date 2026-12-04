@@ -1,0 +1,78 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#9 (2026-12-02): columns functionally dependent on the GROUP BY
+# columns, shown without an aggregate (accepted by MySQL under
+# ONLY_FULL_GROUP_BY), as any_value() in DuckDB. Found by the sysbench-tpcc
+# duckdb_check: TPC-C consistency checks 8 and 9 were refused with a DuckDB
+# binder error. Compared with InnoDB; a _ci string with two spellings in a
+# group and the mode without ONLY_FULL_GROUP_BY stay on InnoDB.
+--source ../include/have_duckdb.inc
+# Byte-for-byte comparisons with InnoDB, refusals of groups with several
+# spellings: duckdb_grouped_spelling = STRICT (the default ANY, any spelling
+# of the group, is tested in offload_grouped_spelling).
+SET SESSION duckdb_grouped_spelling = STRICT;
+CREATE TABLE warehouse (w_id SMALLINT NOT NULL PRIMARY KEY, w_name VARCHAR(10),
+  w_ytd DECIMAL(12,2)) SECONDARY_ENGINE = duckdb;
+CREATE TABLE district (d_id TINYINT NOT NULL, d_w_id SMALLINT NOT NULL, d_ytd DECIMAL(12,2),
+  d_city VARCHAR(20), PRIMARY KEY (d_w_id, d_id)) SECONDARY_ENGINE = duckdb;
+CREATE TABLE history (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, h_d_id TINYINT,
+  h_w_id SMALLINT, h_amount DECIMAL(6,2)) SECONDARY_ENGINE = duckdb;
+INSERT INTO warehouse VALUES (1, 'North', 30.00), (2, 'south', 25.00), (3, 'EAST', 7.50);
+INSERT INTO district VALUES (1, 1, 10.00, 'Paris'), (2, 1, 20.00, 'Lyon'), (1, 2, 25.00, 'paris'),
+  (1, 3, 7.50, 'PARIS');
+INSERT INTO history (h_d_id, h_w_id, h_amount) VALUES (1, 1, 10.00), (2, 1, 15.00), (2, 1, 5.00),
+  (1, 2, 25.00), (1, 3, 7.00);
+ALTER TABLE warehouse SECONDARY_LOAD;
+ALTER TABLE district SECONDARY_LOAD;
+ALTER TABLE history SECONDARY_LOAD;
+--source ../include/wait_applier.inc
+
+--echo # TPC-C checks 8 and 9 (sysbench-tpcc duckdb_check)
+--let $query= SELECT count(*) cn FROM (SELECT w_id, w_ytd, SUM(h_amount) sm FROM history, warehouse WHERE h_w_id = w_id AND w_id = 1 GROUP BY w_id) t1 WHERE w_ytd <> sm
+--source ../include/duckdb_compare.inc
+--let $query= SELECT w_id, w_ytd, SUM(h_amount) sm FROM history, warehouse WHERE h_w_id = w_id GROUP BY w_id ORDER BY w_id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT COUNT(*) FROM (SELECT d_id, d_w_id, SUM(d_ytd) s1 FROM district GROUP BY d_id, d_w_id) d, (SELECT h_d_id, h_w_id, SUM(h_amount) s2 FROM history WHERE h_w_id = 1 GROUP BY h_d_id, h_w_id) h WHERE h_d_id = d_id AND d_w_id = h_w_id AND d_w_id = 1 AND s1 <> s2
+--source ../include/duckdb_compare.inc
+
+--echo # Dependent on the primary key: select list, HAVING, ORDER BY
+--let $query= SELECT w.w_id, w.w_ytd, w.w_name, SUM(h.h_amount) FROM warehouse w JOIN history h ON h.h_w_id = w.w_id GROUP BY w.w_id ORDER BY w.w_ytd DESC
+--source ../include/duckdb_compare.inc
+--let $query= SELECT w.w_id, w.w_ytd, SUM(h.h_amount) s FROM warehouse w JOIN history h ON h.h_w_id = w.w_id GROUP BY w.w_id HAVING w.w_ytd > s ORDER BY w.w_id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT d_w_id, d_id, d_ytd, d_city FROM district GROUP BY d_w_id, d_id ORDER BY d_w_id, d_id
+--source ../include/duckdb_compare.inc
+
+--echo # Dependent through an equality (GROUP BY h_w_id, shown w_ytd)
+--let $query= SELECT h.h_w_id, w.w_ytd, COUNT(*) FROM history h JOIN warehouse w ON w.w_id = h.h_w_id GROUP BY h.h_w_id ORDER BY 1
+--source ../include/duckdb_compare.inc
+
+--echo # A _ci string dependent through an equality: one spelling per group offloaded,
+--echo # two spellings ('Paris', 'paris') refused (InnoDB shows the first it meets)
+--let $query= SELECT d.d_w_id, w.w_name, COUNT(*) FROM district d JOIN warehouse w ON w.w_id = d.d_w_id GROUP BY d.d_w_id ORDER BY 1
+--source ../include/duckdb_compare.inc
+--let $query= SELECT a.d_city, b.d_city, COUNT(*) FROM district a JOIN district b ON b.d_city = a.d_city GROUP BY a.d_city ORDER BY 3
+--source ../include/duckdb_refused.inc
+
+--echo # Without ONLY_FULL_GROUP_BY MySQL shows any row's value: refused
+SET @old_mode = @@SESSION.sql_mode;
+SET SESSION sql_mode = REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '');
+--let $query= SELECT w.w_id, w.w_ytd, SUM(h.h_amount) FROM warehouse w JOIN history h ON h.h_w_id = w.w_id GROUP BY w.w_id ORDER BY w.w_id
+--source ../include/duckdb_refused.inc
+SET SESSION sql_mode = @old_mode;
+
+DROP TABLE warehouse, district, history;
+--source ../include/cleanup.inc

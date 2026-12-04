@@ -1,0 +1,67 @@
+# Copyright (c) 2026-present, Marco Tusa. All rights reserved.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+#
+# DWL#9 (2026-12-02): duckdb_grouped_spelling. A grouped _ci string whose
+# group holds spellings equal under the collation ('Paris', 'paris',
+# 'PARIS'): MySQL shows the first one it meets. ANY (default): DuckDB shows
+# one of them, compared with InnoDB case-insensitively (the spelling may
+# differ, the meaning may not). STRICT: refused, InnoDB answers. Covers a
+# grouped column in a join, a grouped expression, a column dependent on
+# GROUP BY through an equality, MIN / MAX in a join, the SET_VAR hint.
+--source ../include/have_duckdb.inc
+CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL,
+  country VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL) SECONDARY_ENGINE = duckdb;
+CREATE TABLE visit (id INT PRIMARY KEY, city_id INT NOT NULL, place VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+  n INT NOT NULL) SECONDARY_ENGINE = duckdb;
+INSERT INTO city VALUES (1, 'Paris', 'France'), (2, 'paris', 'FRANCE'), (3, 'PARIS', 'france'),
+  (4, 'Rome', 'Italy'), (5, 'ROME', 'italy'), (6, 'Lyon', 'France');
+INSERT INTO visit VALUES (1, 1, 'Louvre', 3), (2, 2, 'louvre', 5), (3, 3, 'Orsay', 2),
+  (4, 4, 'Forum', 7), (5, 5, 'FORUM', 1), (6, 6, 'Fourviere', 4), (7, 1, NULL, 1);
+ALTER TABLE city SECONDARY_LOAD;
+ALTER TABLE visit SECONDARY_LOAD;
+--source ../include/wait_applier.inc
+SELECT @@SESSION.duckdb_grouped_spelling AS default_value;
+
+--echo # ANY (default): offloaded, equal to InnoDB up to the spelling
+--let $query= SELECT c.name, COUNT(*), SUM(v.n) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.name ORDER BY 2, 3
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT a.name, b.name, COUNT(*) FROM city a JOIN city b ON b.name = a.name GROUP BY a.name ORDER BY 3
+--source ../include/duckdb_compare_ci.inc
+--let $query= SELECT c.country, MIN(v.place), MAX(v.place) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.country ORDER BY 2
+--source ../include/duckdb_compare_ci.inc
+
+--echo # STRICT: the same queries run on InnoDB
+SET SESSION duckdb_grouped_spelling = STRICT;
+--let $query= SELECT c.name, COUNT(*), SUM(v.n) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.name ORDER BY 2, 3
+--source ../include/duckdb_refused.inc
+--let $query= SELECT CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+--source ../include/duckdb_refused.inc
+--let $query= SELECT a.name, b.name, COUNT(*) FROM city a JOIN city b ON b.name = a.name GROUP BY a.name ORDER BY 3
+--source ../include/duckdb_refused.inc
+--let $query= SELECT c.country, MIN(v.place), MAX(v.place) FROM city c JOIN visit v ON v.city_id = c.id GROUP BY c.country ORDER BY 2
+--source ../include/duckdb_refused.inc
+--echo # STRICT still offloads groups with a single spelling (Lyon)
+--let $query= SELECT c.name, COUNT(*) FROM city c JOIN visit v ON v.city_id = c.id WHERE c.id = 6 GROUP BY c.name
+--source ../include/duckdb_compare.inc
+SET SESSION duckdb_grouped_spelling = DEFAULT;
+
+--echo # The SET_VAR hint
+--let $query= SELECT /*+ SET_VAR(duckdb_grouped_spelling = STRICT) */ CONCAT(name, '') AS n, COUNT(*) FROM city GROUP BY CONCAT(name, '') ORDER BY 2
+--source ../include/duckdb_refused.inc
+
+DROP TABLE city, visit;
+--source ../include/cleanup.inc

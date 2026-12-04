@@ -719,7 +719,19 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
         // first one met, the smallest primary key in a scan. The tie is
         // broken on the primary key (negated for MAX).
         // In a join the first row met depends on the join order: refused.
-        if (m_block->tables.size() > 1) return refuse("padded_min_max_in_join");
+        // In a join the first row met depends on the join order: with
+        // duckdb_grouped_spelling = ANY (DWL#9) the smallest key wins and
+        // among equal keys any spelling; STRICT refuses.
+        if (m_block->tables.size() > 1) {
+          if (grouped_spelling(m_thd) != GroupedSpelling::ANY)
+            return refuse("padded_min_max_in_join");
+          std::string key;
+          if (expr(arg, &a) || order_key(arg, &key)) return true;
+          const bool min = f == Item_sum::MIN_FUNC;
+          *out = std::string(min ? "arg_min(" : "arg_max(") + a + ", " + key +
+                 ") FILTER (WHERE " + a + " IS NOT NULL)";
+          return false;
+        }
         // An expression (DWL#9 2b): its key is computed in DuckDB
         // (rtrim / mysql_weight()); on one table, so the tie is broken on
         // that table's primary key as for a column.

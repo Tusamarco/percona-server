@@ -15,6 +15,10 @@
 #
 # Queries that must be refused (reason recorded) and give the InnoDB rows with ON.
 --source ../include/have_duckdb.inc
+# Byte-for-byte comparisons with InnoDB, refusals of groups with several
+# spellings: duckdb_grouped_spelling = STRICT (the default ANY, any spelling
+# of the group, is tested in offload_grouped_spelling).
+SET SESSION duckdb_grouped_spelling = STRICT;
 --source ../include/tables_g.inc
 --source ../include/tables_p6.inc
 --source ../include/tables_6c.inc

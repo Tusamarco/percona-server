@@ -30,6 +30,7 @@ duckdb_enable
 duckdb_encryption
 duckdb_executor_stack_size
 duckdb_executor_threads
+duckdb_grouped_spelling
 duckdb_history_check_only
 duckdb_history_request_wait_timeout
 duckdb_history_scope

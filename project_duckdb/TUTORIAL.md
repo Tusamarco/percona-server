@@ -574,21 +574,31 @@ SELECT COUNT(*) AS n, MIN(id) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN
 -- 3 1, 2 4, 2 6, 2 8
 ```
 
-Showing the grouped value is different: MySQL shows the spelling of the
-first row it meets, which depends on its plan, and DuckDB cannot know it.
-When a group holds more than one spelling the query runs on InnoDB (the
-check runs in the query itself):
+Showing the grouped value is a choice: MySQL shows the spelling of the
+first row it meets, which depends on its plan, so `Mál`, `Mal` and `MÁL`
+are all correct answers for that group. `duckdb_grouped_spelling` decides
+(since 2026-12-02):
 
 ```sql
+-- ANY (default): DuckDB shows one of the group's spellings
+SELECT LEFT(city, 3) AS c, COUNT(*) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
+-- e.g. Mál 3, Str 2, İst 2, Zür 2  (or Mal 3, ...: the same value for the collation)
+
+-- STRICT: InnoDB's spelling or InnoDB; with FORCED an error
+SET SESSION duckdb_grouped_spelling = STRICT;
 SELECT LEFT(city, 3) AS c, COUNT(*) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
 -- FORCED: ERROR 3877: ... grouped_string_value_in_join: a group holds values
 --         that are equal under the collation but stored differently ...
 SET SESSION use_secondary_engine = ON;
 SELECT LEFT(city, 3) AS c, COUNT(*) FROM customers GROUP BY LEFT(city, 3) ORDER BY MIN(id);
 -- InnoDB answers: Mál 3, Str 2, İst 2, Zür 2
+SET SESSION duckdb_grouped_spelling = DEFAULT, use_secondary_engine = FORCED;
 ```
 
-When every group has a single spelling, the value is shown from DuckDB.
+Use `STRICT` when results must match InnoDB byte for byte (comparisons,
+tests); `ANY` serves more queries from DuckDB and changes no meaning.
+With `STRICT`, groups with a single spelling are still shown from
+DuckDB.
 
 Not yet in DuckDB (they run on InnoDB): `SELECT DISTINCT` and UNION /
 INTERSECT / EXCEPT on such text, UPPER / LOWER, and `IN (SELECT ...)`
@@ -1156,6 +1166,19 @@ limit). The longest wait, in seconds. A timeout or `KILL QUERY` stops only
 the wait: the DDL is committed and the copy is still reloaded; meanwhile
 queries on the table run on InnoDB.
 
+**`duckdb_grouped_spelling`** (session, global or `SET_VAR` hint, default
+ANY, since 2026-12-02). A grouped `_ci` or PAD SPACE string whose group
+holds values equal under the collation but spelled differently
+(`'Paris'`, `'paris'`): MySQL shows the first one it meets, which depends
+on its plan. ANY: DuckDB shows one of them (the same value for the
+collation). STRICT: such queries run on InnoDB, so results match
+InnoDB's bytes (section 4.7).
+
+```sql
+SELECT /*+ SET_VAR(duckdb_grouped_spelling = STRICT) */ city, COUNT(*)
+  FROM customers c JOIN vip v ON v.name = c.name GROUP BY city;
+```
+
 **`duckdb_offload_float_aggregates`** (session, global or `SET_VAR` hint,
 default APPROXIMATE). SUM and AVG of FLOAT and DOUBLE values: DuckDB adds
 them in parallel in no fixed order, so the last digits can differ from
@@ -1343,8 +1366,9 @@ Common reasons:
 |---|---|
 | `unsupported_function:<name>`, `unsupported_aggregate:<name>` | Not translated yet: InnoDB answers. |
 | `collation:<column> (...)` | An operation on a string whose collation DuckDB cannot reproduce exactly (e.g. LIKE on `_ci`). |
-| `grouped_string_value_in_join` | A grouped `_ci` or PAD SPACE string shown in a join, or a grouped string expression (`GROUP BY CONCAT(name, '')`, also on one table), where a group of the result holds values equal under the collation but stored differently (`'a'` and `'a '`, `'A'` and `'a'`, `'Köln'` and `'Koln'`): InnoDB shows the first one it meets, which depends on its plan. Groups with one stored value are offloaded (checked in the query, 2026-11-22; expressions under `_ci` since DWL-09 2b). The name is kept for compatibility. |
+| `grouped_string_value_in_join` | With `duckdb_grouped_spelling = STRICT`: a grouped `_ci` or PAD SPACE string shown in a join, or a grouped string expression (`GROUP BY CONCAT(name, '')`, also on one table), where a group of the result holds values equal under the collation but stored differently (`'a'` and `'a '`, `'A'` and `'a'`, `'Köln'` and `'Koln'`): InnoDB shows the first one it meets, which depends on its plan. Groups with one stored value are offloaded (checked in the query, 2026-11-22; expressions under `_ci` since DWL-09 2b). The name is kept for compatibility. |
 | `arithmetic_on_unsigned` | Unsigned arithmetic that could leave 0..2^64-1 (MySQL error 1690). |
+| `ungrouped_column:<name>` | A column neither grouped nor aggregated in a grouped query while `sql_mode` lacks `ONLY_FULL_GROUP_BY`: MySQL shows some row's value. With the mode (the default) such a column is dependent on the GROUP BY columns and runs in DuckDB. |
 | `column_type_in_function:<name>` | A TIME, ENUM, SET, YEAR or BIT column inside a function the plugin does not translate for that type. |
 | `applier_behind` | The copy is not yet current for this connection's last commit (5 s wait expired). |
 | `not_loaded:<table>` | That table has no copy. |

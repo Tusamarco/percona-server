@@ -1,3 +1,4 @@
+SET SESSION duckdb_grouped_spelling = STRICT;
 CREATE TABLE es (id INT PRIMARY KEY,
 ai VARCHAR(30) COLLATE utf8mb4_0900_ai_ci, ascs VARCHAR(30) COLLATE utf8mb4_0900_as_cs,
 gen VARCHAR(30) COLLATE utf8mb4_general_ci, tr VARCHAR(30) COLLATE utf8mb4_tr_0900_ai_ci,
