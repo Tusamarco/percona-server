@@ -82,6 +82,71 @@ ALTER TABLE ws SECONDARY_LOAD;
 --let $query= SELECT id, rn FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY region ORDER BY id) AS rn FROM ws) t WHERE rn = 1 ORDER BY id
 --source ../include/duckdb_compare.inc
 
+--echo # Step 1b: aggregates over a window, default frames (peers included)
+--let $query= SELECT id, SUM(amount) OVER () AS s, COUNT(*) OVER () AS n, COUNT(amount) OVER () AS na, AVG(amount) OVER () AS a FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, SUM(amount) OVER w AS s, COUNT(*) OVER w AS n, AVG(amount) OVER w AS a, MIN(d) OVER w AS lo, MAX(amount) OVER w AS hi FROM ws WINDOW w AS (PARTITION BY region) ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, SUM(amount) OVER (ORDER BY amount) AS running, COUNT(*) OVER (ORDER BY amount DESC) AS n FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, SUM(id) OVER (PARTITION BY cat ORDER BY id) AS s, AVG(id) OVER (ORDER BY region, id) AS a FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+
+--echo # Explicit frames: ROWS, RANGE with offsets (DECIMAL too), empty frames
+--let $query= SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s, AVG(amount) OVER (ORDER BY id ROWS 2 PRECEDING) AS a FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS n, MAX(amount) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS hi FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS s, COUNT(amount) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS n, AVG(amount) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) AS a FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, COUNT(*) OVER (ORDER BY amount RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) AS n, SUM(amount) OVER (ORDER BY amount DESC RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS s FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, MIN(amount) OVER (PARTITION BY region ORDER BY amount RANGE BETWEEN 4.5 PRECEDING AND 2.25 FOLLOWING) AS lo, COUNT(*) OVER (ORDER BY id RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS n FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, SUM(amount) OVER (ORDER BY amount RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS s, SUM(amount) OVER (ORDER BY amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS r FROM ws ORDER BY amount, id
+--source ../include/duckdb_compare.inc
+
+--echo # Over a GROUP BY result, shares of a total, in ORDER BY, in a derived table
+--let $query= SELECT cat, SUM(amount) AS s, SUM(SUM(amount)) OVER (ORDER BY cat) AS running, COUNT(*) OVER () AS groups_n FROM ws GROUP BY cat ORDER BY cat
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, amount, amount / SUM(amount) OVER (PARTITION BY region) AS share FROM ws ORDER BY id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id FROM ws ORDER BY SUM(amount) OVER (PARTITION BY region) DESC, id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT id, s FROM (SELECT id, amount, AVG(amount) OVER (PARTITION BY cat) AS s FROM ws) t WHERE amount > s ORDER BY id
+--source ../include/duckdb_compare.inc
+
+--let $query= SELECT a.id, SUM(b.amount) OVER (PARTITION BY a.cat ORDER BY a.id) AS s FROM ws a JOIN ws b ON b.id = a.id ORDER BY a.id
+--source ../include/duckdb_compare.inc
+--let $query= SELECT a.cat, SUM(b.id) AS s, AVG(SUM(b.id)) OVER () AS a, MAX(COUNT(*)) OVER (ORDER BY a.cat ROWS 1 PRECEDING) AS m FROM ws a JOIN ws b ON b.region = a.region GROUP BY a.cat ORDER BY a.cat
+--source ../include/duckdb_compare.inc
+
+--echo # A frame offset given as a parameter (both runs must print the same rows)
+SET @n = 2;
+PREPARE ps FROM 'SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN ? PRECEDING AND CURRENT ROW) AS s FROM ws ORDER BY id';
+SET SESSION use_secondary_engine = OFF;
+EXECUTE ps USING @n;
+SET SESSION use_secondary_engine = FORCED;
+EXECUTE ps USING @n;
+SET SESSION use_secondary_engine = ON;
+DEALLOCATE PREPARE ps;
+
+--echo # MIN / MAX of a _ci string over a window follow duckdb_grouped_spelling
+--let $query= SELECT id, MIN(region) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS lo, MAX(region) OVER () AS hi FROM ws ORDER BY id
+--source ../include/duckdb_compare_ci.inc
+SET SESSION duckdb_grouped_spelling = STRICT, use_secondary_engine = FORCED;
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT id, MAX(region) OVER () AS hi FROM ws ORDER BY id;
+SET SESSION duckdb_grouped_spelling = DEFAULT, use_secondary_engine = ON;
+
+--echo # Not yet (step 1c): LEAD / LAG, FIRST_VALUE / LAST_VALUE / NTH_VALUE
+SET SESSION use_secondary_engine = FORCED;
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT id, LAG(amount) OVER (ORDER BY id) AS prev FROM ws ORDER BY id;
+--error ER_SECONDARY_ENGINE_PLUGIN
+SELECT id, FIRST_VALUE(amount) OVER (ORDER BY id) AS f FROM ws ORDER BY id;
+SET SESSION use_secondary_engine = ON;
+
 --echo # PAD SPACE: 'Rome' and 'Rome  ' are one partition and peers
 CREATE TABLE wp (id INT PRIMARY KEY, c VARCHAR(10) COLLATE utf8mb4_general_ci,
   b VARCHAR(10) COLLATE utf8mb4_bin) SECONDARY_ENGINE = duckdb;

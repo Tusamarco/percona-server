@@ -204,7 +204,14 @@ bool Generator::weight_expr(Item *item, const CHARSET_INFO *cs,
   const Block *owner = m_block;
   while (owner != nullptr && owner->tables.count(f->field->table) == 0)
     owner = owner->parent;
-  if (owner == nullptr) return refuse("outer_or_other_table_column");
+  if (owner == nullptr) {
+    // A column of a temporary table of the server's plan (a window
+    // function's argument, DWL#9 1b): the statement's column it was made
+    // from.
+    if (Item_field *src = source_column(f); src != nullptr)
+      return weight_expr(src, cs, out);
+    return refuse("outer_or_other_table_column");
+  }
   const TableInfo &ti = m_info[f->field->table];
   const std::string name =
       ti.positional ? "c" + std::to_string(f->field->field_index() -

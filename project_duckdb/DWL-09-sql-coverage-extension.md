@@ -25,7 +25,7 @@ InnoDB today.
 
 | # | Item | Priority | Phase | Notes |
 |---|---|---|---|---|
-| 1 | Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames | high | Beta | ordering and peers under MySQL collations (weight columns), NULL ordering, frame semantics; **1a (ranking) done 2026-12-04** |
+| 1 | Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames | high | Beta | ordering and peers under MySQL collations (weight columns), NULL ordering, frame semantics; **1a (ranking) and 1b (aggregates over a window, frames) done 2026-12-04** |
 | 2 | LIKE and string functions on `_ci` and other non-binary collations; GROUP BY a string expression, IN, DISTINCT / UNION DISTINCT on such strings | high | Beta | most schemas use `utf8mb4_0900_ai_ci`; may stay partial |
 | 3 | TIMESTAMPDIFF, STR_TO_DATE, multi-part interval units | high | Beta | MySQL rounding and invalid-date rules |
 | 4 | Functions on TIMESTAMP columns under named time zones with daylight saving | high | Beta | today UTC and fixed offsets only |
@@ -259,6 +259,46 @@ analytic set extended with a few ranking queries.
   (`round_of_double`, e.g. `ROUND(PERCENT_RANK() OVER w, 4)`), and an ENUM
   column of a derived table in the outer ORDER BY
   (`enum_order_outside_base_table`).
+
+### Step 1b as implemented (2026-12-04)
+
+- `window_function()` sends COUNT, SUM, AVG, MIN, MAX over a window to
+  `aggregate_call(s, over)`, the body of `aggregate()` with ` OVER (...)`
+  after each aggregate call it prints (`sum(x) OVER w`, the exact AVG as
+  `sum(x) OVER w` divided by `count(x) OVER w`, `arg_min(...) FILTER
+  (...) OVER w`). A window aggregate does not count as an aggregate level,
+  so the aggregates of the GROUP BY inside it are allowed.
+- `window_over(w, true)` adds the frame from `Window::frame()` unless MySQL
+  marks it `m_originally_absent` (the default frame, the same in DuckDB):
+  ROWS / RANGE BETWEEN two borders (`window_border()`); an offset is a
+  constant or parameter printed as a literal; RANGE with an offset only on
+  one numeric ORDER BY item (`window_range_order` otherwise; MySQL refuses
+  the other cases itself); INTERVAL offsets refused `window_interval`
+  (1c); GROUPS and EXCLUDE, which MySQL refuses, `window_frame`.
+- MIN / MAX of PAD / WEIGHT strings over a window: ANY prints `arg_min /
+  arg_max` on the sort key, STRICT refuses `padded_min_max_in_window`.
+- Three places where the server's plan hands a window function columns of
+  its temporary tables instead of the statement's items:
+  - an aggregate of the GROUP BY inside a window function (`SUM(SUM(x))
+    OVER`): a column of the window's table named after the aggregate's
+    result column; `grouped_aggregate()` finds the aggregate among the
+    block's items by that name (two different aggregates with one name:
+    refused as before);
+  - a column of the same table twice (`ws a JOIN ws b`):
+    `source_column()` now picks the copy whose alias the column still
+    names;
+  - the weight of a `_ci` column through a temporary column
+    (`weight_expr()`): mapped back with `source_column()`.
+- Test `offload_window`: 39 queries against InnoDB, all run in DuckDB,
+  plus a prepared statement with a frame offset as a parameter, MIN / MAX
+  of `_ci` text under STRICT refused, LAG and FIRST_VALUE refused until
+  1c.
+- Measured on a release build, 300,000 rows (TUTORIAL 4.9): daily totals
+  with a running total and a 7-day average 0.04 s (InnoDB 0.44 s); share
+  of each customer in its region 0.09 s (InnoDB 0.65 s).
+- BIT_AND / OR / XOR and STD / VARIANCE over a window come with item 6
+  (those aggregates are not translated without a window either): through
+  `aggregate_call()` they get the window form at the same time.
 
 ### duckdb_grouped_spelling (decided 2026-12-02)
 

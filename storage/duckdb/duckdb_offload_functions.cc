@@ -638,8 +638,10 @@ bool Generator::temporal_arg(Item *item, std::string *out) {
 // PARTITION BY the items' equality keys (weights / PAD SPACE keys for
 // strings, as GROUP BY), ORDER BY their sort keys with MySQL's NULL
 // placement (as the query's ORDER BY), so partitions and peers follow the
-// collation. The frame is added by the functions that use one.
-bool Generator::window_over(const Window *w, std::string *out) {
+// collation. with_frame: the frame too, as MySQL resolved it (the
+// aggregates; the ranking functions ignore it).
+bool Generator::window_over(const Window *w, bool with_frame,
+                            std::string *out) {
   std::string partition;
   if (const PT_order_list *p = w->effective_partition_by(); p != nullptr) {
     for (ORDER *o = p->value.first; o != nullptr; o = o->next) {
@@ -676,15 +678,81 @@ bool Generator::window_over(const Window *w, std::string *out) {
                (desc ? " DESC NULLS LAST" : " ASC NULLS FIRST");
     }
   }
-  *out = "OVER (" +
-         (partition.empty() ? std::string() : "PARTITION BY " + partition) +
-         (!partition.empty() && !order.empty() ? " " : "") +
-         (order.empty() ? std::string() : "ORDER BY " + order) + ")";
+  // The frame (step 1b). A frame the query did not write is the standard's
+  // default, the same in DuckDB (with ORDER BY: RANGE from UNBOUNDED
+  // PRECEDING to CURRENT ROW, peers included; without: the partition).
+  std::string frame;
+  const PT_frame *f = with_frame ? w->frame() : nullptr;
+  if (f != nullptr && !f->m_originally_absent) {
+    if (f->m_query_expression == WFU_GROUPS || f->m_exclusion != nullptr)
+      return refuse("window_frame");  // MySQL refuses both itself
+    // RANGE with an offset: MySQL requires one ORDER BY item, numeric or
+    // temporal (the temporal ones take an INTERVAL: step 1c). The offset
+    // is added to the value itself, so the key must be the number.
+    const bool range = f->m_query_expression == WFU_RANGE;
+    const auto offset = [](const PT_border *b) {
+      return b->m_border_type == WBT_VALUE_PRECEDING ||
+             b->m_border_type == WBT_VALUE_FOLLOWING;
+    };
+    if (range && (offset(f->m_from) || offset(f->m_to))) {
+      const PT_order_list *ob = w->effective_order_by();
+      Item *key = ob == nullptr || ob->value.elements != 1
+                      ? nullptr
+                      : (*ob->value.first->item)->real_item();
+      if (key == nullptr || is_string(key) || key->is_temporal() ||
+          special_column(key) != SpecialColumn::NONE)
+        return refuse("window_range_order");
+    }
+    std::string from, to;
+    if (window_border(f->m_from, &from) || window_border(f->m_to, &to))
+      return true;
+    frame = std::string(range ? "RANGE" : "ROWS") + " BETWEEN " + from +
+            " AND " + to;
+  }
+  std::string spec =
+      partition.empty() ? std::string() : "PARTITION BY " + partition;
+  for (const std::string *part : {&order, &frame}) {
+    if (part->empty()) continue;
+    if (!spec.empty()) spec += " ";
+    spec += (part == &order ? "ORDER BY " : "") + *part;
+  }
+  *out = "OVER (" + spec + ")";
   return false;
 }
 
+// One border of a window frame. An offset is a constant or a parameter
+// (MySQL checks it is not negative); an INTERVAL offset is step 1c.
+bool Generator::window_border(const PT_border *b, std::string *out) {
+  switch (b->m_border_type) {
+    case WBT_CURRENT_ROW:
+      *out = "CURRENT ROW";
+      return false;
+    case WBT_UNBOUNDED_PRECEDING:
+      *out = "UNBOUNDED PRECEDING";
+      return false;
+    case WBT_UNBOUNDED_FOLLOWING:
+      *out = "UNBOUNDED FOLLOWING";
+      return false;
+    case WBT_VALUE_PRECEDING:
+    case WBT_VALUE_FOLLOWING: {
+      if (b->m_date_time) return refuse("window_interval");
+      Item *v = b->border() == nullptr ? nullptr : b->border()->real_item();
+      if (v == nullptr || !is_constant(v) || v->is_null())
+        return refuse("window_frame_offset");
+      std::string k;
+      if (expr(v, &k)) return true;
+      *out = k + (b->m_border_type == WBT_VALUE_PRECEDING ? " PRECEDING"
+                                                          : " FOLLOWING");
+      return false;
+    }
+  }
+  return refuse("window_frame");
+}
+
 // A window function (DWL#9 item 1). Step 1a: the ranking functions, which
-// ignore the frame (in SQL, MySQL and DuckDB alike).
+// ignore the frame (in SQL, MySQL and DuckDB alike). Step 1b: the
+// aggregates over a window, translated as without one, each aggregate call
+// of the translation followed by the window with its frame.
 bool Generator::window_function(Item_sum *s, std::string *out) {
   const Window *w = s->window();
   if (w == nullptr) return refuse("window_without_window");
@@ -701,7 +769,7 @@ bool Generator::window_function(Item_sum *s, std::string *out) {
           {Item_sum::DENSE_RANK_FUNC, "dense_rank()"},
           {Item_sum::CUME_DIST_FUNC, "cume_dist()"},
           {Item_sum::PERCENT_RANK_FUNC, "percent_rank()"}};
-      if (window_over(w, &over)) return true;
+      if (window_over(w, false, &over)) return true;
       *out = std::string(names.at(s->sum_func())) + " " + over;
       return false;
     }
@@ -713,10 +781,17 @@ bool Generator::window_function(Item_sum *s, std::string *out) {
         return refuse("ntile_argument");
       const longlong v = n->val_int();
       if (n->null_value || v <= 0) return refuse("ntile_argument");
-      if (window_over(w, &over)) return true;
+      if (window_over(w, false, &over)) return true;
       *out = "ntile(" + std::to_string(v) + ") " + over;
       return false;
     }
+    case Item_sum::COUNT_FUNC:
+    case Item_sum::SUM_FUNC:
+    case Item_sum::AVG_FUNC:
+    case Item_sum::MIN_FUNC:
+    case Item_sum::MAX_FUNC:
+      if (window_over(w, true, &over)) return true;
+      return aggregate_call(s, " " + over, out);
     default:
       return refuse(std::string("window_function:") + s->func_name());
   }
@@ -728,6 +803,15 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
   if (s->aggr_query_block != nullptr && m_block->qb != nullptr &&
       s->aggr_query_block != m_block->qb)
     return refuse("aggregate_of_outer_query");
+  return aggregate_call(s, "", out);
+}
+
+// An aggregate; over: empty, or " OVER (...)" after each aggregate call
+// (a window aggregate, DWL#9 1b). A window aggregate may hold aggregates of
+// the GROUP BY (SUM(SUM(x)) OVER ...): those are translated without it.
+bool Generator::aggregate_call(Item_sum *s, const std::string &over,
+                               std::string *out) {
+  const bool window = !over.empty();
   const Item_sum::Sumfunctype f = s->sum_func();
   if (s->argument_count() != 1) return refuse("aggregate_arguments");
   Item *arg = s->get_arg(0)->real_item();
@@ -735,20 +819,23 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
       f != Item_sum::COUNT_FUNC)
     return refuse(std::string("json_or_geometry_in_aggregate:") +
                   s->func_name());
-  m_block->agg_depth++;
+  // Not for a window aggregate: the aggregates inside it are allowed.
+  const int depth = window ? 0 : 1;
+  m_block->agg_depth += depth;
   struct Leave {
     int &d;
-    ~Leave() { d--; }
-  } leave{m_block->agg_depth};
+    int n;
+    ~Leave() { d -= n; }
+  } leave{m_block->agg_depth, depth};
   std::string a;
   switch (f) {
     case Item_sum::COUNT_FUNC:
       if (is_constant(arg) && !arg->is_null()) {
-        *out = "count(*)";
+        *out = "count(*)" + over;
         return false;
       }
       if (expr(arg, &a)) return true;
-      *out = "count(" + a + ")";
+      *out = "count(" + a + ")" + over;
       return false;
     case Item_sum::COUNT_DISTINCT_FUNC:
       if (is_string(arg)) {
@@ -758,7 +845,7 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
       } else if (expr(arg, &a)) {
         return true;
       }
-      *out = "count(DISTINCT " + a + ")";
+      *out = "count(DISTINCT " + a + ")" + over;
       return false;
     case Item_sum::SUM_FUNC:
     case Item_sum::SUM_DISTINCT_FUNC:
@@ -781,13 +868,13 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
                             f == Item_sum::AVG_DISTINCT_FUNC;
       const std::string d = distinct ? "DISTINCT " : "";
       if (f == Item_sum::SUM_FUNC || f == Item_sum::SUM_DISTINCT_FUNC) {
-        *out = "sum(" + d + a + ")";
+        *out = "sum(" + d + a + ")" + over;
         return false;
       }
       // MySQL's AVG of integers and decimals is an exact decimal; DuckDB's
       // AVG is DOUBLE: exact sum divided by the count.
       if (arg->result_type() == REAL_RESULT) {
-        *out = "avg(" + d + a + ")";
+        *out = "avg(" + d + a + ")" + over;
         return false;
       }
       // MySQL divides the exact sum by the count with its decimal division
@@ -795,9 +882,9 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
       // AVG keeps the truncated digits (Item_sum_avg::val_decimal does not
       // round; the output does).
       // The sum has at most the argument's digits plus 19 (row count).
-      return exact_division("sum(" + d + a + ")",
+      return exact_division("sum(" + d + a + ")" + over,
                             static_cast<int>(arg->decimals),
-                            "count(" + d + a + ")", 0, -1,
+                            "count(" + d + a + ")" + over, 0, -1,
                             static_cast<int>(arg->decimal_precision()) + 19,
                             out);
     }
@@ -809,18 +896,19 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
         // Values equal under PAD SPACE ('' and ' ') tie: MySQL keeps the
         // first one met, the smallest primary key in a scan. The tie is
         // broken on the primary key (negated for MAX).
-        // In a join the first row met depends on the join order: refused.
-        // In a join the first row met depends on the join order: with
-        // duckdb_grouped_spelling = ANY (DWL#9) the smallest key wins and
-        // among equal keys any spelling; STRICT refuses.
-        if (m_block->tables.size() > 1) {
+        // In a join the first row met depends on the join order, over a
+        // window on MySQL's frame processing: with duckdb_grouped_spelling
+        // = ANY (DWL#9) the smallest key wins and among equal keys any
+        // spelling; STRICT refuses.
+        if (m_block->tables.size() > 1 || window) {
           if (grouped_spelling(m_thd) != GroupedSpelling::ANY)
-            return refuse("padded_min_max_in_join");
+            return refuse(window ? "padded_min_max_in_window"
+                                 : "padded_min_max_in_join");
           std::string key;
           if (expr(arg, &a) || order_key(arg, &key)) return true;
           const bool min = f == Item_sum::MIN_FUNC;
           *out = std::string(min ? "arg_min(" : "arg_max(") + a + ", " + key +
-                 ") FILTER (WHERE " + a + " IS NOT NULL)";
+                 ") FILTER (WHERE " + a + " IS NOT NULL)" + over;
           return false;
         }
         // An expression (DWL#9 2b): its key is computed in DuckDB
@@ -847,7 +935,7 @@ bool Generator::aggregate(Item_sum *s, std::string *out) {
       if (is_string(arg) && str_mode(arg) == StrMode::REFUSE)
         return refuse_collation(arg);
       if (expr(arg, &a)) return true;
-      *out = std::string(fn) + "(" + a + ")";
+      *out = std::string(fn) + "(" + a + ")" + over;
       return false;
     }
     default:

@@ -869,7 +869,7 @@ DATE_FORMAT; NOT EXISTS as anti join; TPC-H 22/22, `tpch/README.md`).
 | Row value constructors `(a, b) IN (...)`, `(a, b) = (...)` | missing | |
 | Prepared statement parameters (`?`), stored program variables and parameters, user variables (`@x`) | done | their value as a constant at every execution (2026-11-23, T1, MTR `offload_params`); `@x := ...` in the statement refused |
 | GROUP BY ROLLUP, CUBE, GROUPING SETS, GROUPING() | missing | refused `rollup` |
-| Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames) | partial | ranking functions done (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE; PARTITION BY / ORDER BY on the collation keys, MySQL's NULL placement, ENUM by index, named windows, after GROUP BY, in ORDER BY) (DWL#9 1a, 2026-12-04); aggregates over a window (1b), LEAD / LAG and FIRST / LAST / NTH_VALUE (1c) refused `window_function:<name>` |
+| Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, aggregates OVER, frames) | partial | ranking functions done (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE; PARTITION BY / ORDER BY on the collation keys, MySQL's NULL placement, ENUM by index, named windows, after GROUP BY, in ORDER BY) (DWL#9 1a, 2026-12-04); COUNT / SUM / AVG (exact) / MIN / MAX over a window with ROWS / RANGE frames, also over a GROUP BY result (`SUM(SUM(x)) OVER`) (1b, 2026-12-04); LEAD / LAG, FIRST / LAST / NTH_VALUE, RANGE with INTERVAL (1c) refused `window_function:<name>`, `window_interval` |
 | TABLESAMPLE | missing | |
 | VALUES / TABLE statements, JSON_TABLE | missing | |
 | A column dependent on the GROUP BY columns, without aggregate (`GROUP BY w_id` showing `w_ytd`) | done | `any_value()` under `ONLY_FULL_GROUP_BY` (MySQL proved one value per group); `_ci` / PAD SPACE strings by the grouped string rule; without the mode refused `ungrouped_column` (DWL#9 item 13, 2026-12-02, MTR `offload_group_dependent`) |
@@ -1257,7 +1257,7 @@ The work on them is DWL#9, SQL coverage extension (2026-11-28).
 | Priority | Gap | Why | Effort |
 |---|---|---|---|
 | Done | Grouped strings in joins, VARCHAR and non-binary collations | 2026-11-22: checked per group in the query | done |
-| High / partial | Window functions | In most modern analytic queries | ranking functions done 2026-12-04 (DWL#9 1a); aggregates over a window and LEAD / LAG / FIRST_VALUE pending (1b, 1c) |
+| High / partial | Window functions | In most modern analytic queries | ranking functions and aggregates over a window with frames done 2026-12-04 (DWL#9 1a, 1b); LEAD / LAG / FIRST_VALUE and INTERVAL frames pending (1c) |
 | Done / partial | CAST / CONVERT | 2026-11-24: numbers and dates; string, DOUBLE and TIMESTAMP sources still refused | medium (MySQL conversion rules, truncation) |
 | Done / partial | DATE_FORMAT, NOW() / CURRENT_DATE in expressions | 2026-11-24: done (week codes, TIMESTAMP arguments refused) | medium |
 | High | TIMESTAMPDIFF, STR_TO_DATE | Reports compute intervals and parse dates | medium |

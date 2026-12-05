@@ -666,7 +666,7 @@ SET SESSION duckdb_grouped_spelling = DEFAULT, use_secondary_engine = ON;
 DROP TABLE customers, vip;
 ```
 
-### 4.9 Window functions: ranking
+### 4.9 Window functions
 
 ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST and NTILE run in
 DuckDB (since DWL-09 step 1a), with PARTITION BY and ORDER BY following
@@ -718,9 +718,45 @@ an order SQL leaves open: MySQL and DuckDB may number them differently.
 End the window's ORDER BY with a unique column (`customer`, `id` above)
 when the numbers must be repeatable.
 
-Not yet in DuckDB (they run on InnoDB): aggregates over a window (`SUM(x)
-OVER (...)`), LEAD / LAG, FIRST_VALUE / LAST_VALUE / NTH_VALUE; they are
-the next steps of DWL-09.
+COUNT, SUM, AVG, MIN and MAX run over a window too (since DWL-09 step
+1b), with the frames MySQL accepts (ROWS, RANGE with a number, UNBOUNDED,
+CURRENT ROW) and the standard's default frame when none is written (with
+ORDER BY: from the start of the partition to the current row and its
+peers). Over a GROUP BY result, an aggregate of the groups goes inside:
+
+```sql
+-- Daily totals, running total, average of the last 7 days
+SELECT DATE(placed_at) AS day, SUM(amount) AS total,
+       SUM(SUM(amount)) OVER (ORDER BY DATE(placed_at)) AS running,
+       AVG(SUM(amount)) OVER (ORDER BY DATE(placed_at)
+                              ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS avg_7d
+FROM orders GROUP BY DATE(placed_at) ORDER BY day LIMIT 3;
+-- 2024-01-01  59608.00   59608.00  59608.000000
+-- 2024-01-02  78968.00  138576.00  69288.000000
+-- 2024-01-03  66328.00  204904.00  68301.333333
+
+-- Share of each customer in the total of the region
+SELECT region, customer, total,
+       ROUND(100 * total / SUM(total) OVER (PARTITION BY region), 3) AS pct
+FROM (SELECT region, customer, SUM(amount) AS total
+      FROM orders GROUP BY region, customer) t
+ORDER BY total DESC, customer LIMIT 3;
+-- west  999   5994.00  0.160
+-- west  1999  5994.00  0.160
+-- west  2999  5994.00  0.160
+```
+
+AVG of a DECIMAL keeps MySQL's exact digits, as without a window. The
+first query takes 0.04 s in DuckDB against 0.44 s on InnoDB, the second
+0.09 s against 0.65 s (release build, 2026-12-04).
+
+MIN / MAX of a `_ci` text over a window: equal values spelled differently
+(`'Paris'`, `'paris'`) tie, and which one is shown follows
+`duckdb_grouped_spelling` (4.7): `ANY` one of them, `STRICT` InnoDB.
+
+Not yet in DuckDB (they run on InnoDB): LEAD / LAG, FIRST_VALUE /
+LAST_VALUE / NTH_VALUE, RANGE frames with an INTERVAL (step 1c of DWL-09);
+JSON_ARRAYAGG / JSON_OBJECTAGG over a window (with the JSON functions).
 
 ---
 
@@ -1486,7 +1522,7 @@ Common reasons:
 | `column_type_in_function:<name>` | A TIME, ENUM, SET, YEAR or BIT column inside a function the plugin does not translate for that type. |
 | `applier_behind` | The copy is not yet current for this connection's last commit (5 s wait expired). |
 | `not_loaded:<table>` | That table has no copy. |
-| `window_function:<name>`, `unsupported_item:...` | A window function not translated yet (aggregates over a window, LEAD / LAG, FIRST / LAST / NTH_VALUE) and other constructs. |
+| `window_function:<name>`, `window_interval`, `unsupported_item:...` | A window function not translated yet (LEAD / LAG, FIRST / LAST / NTH_VALUE, JSON_ARRAYAGG / JSON_OBJECTAGG), a RANGE frame with an INTERVAL, and other constructs. |
 
 ### 12.4 The applier is behind or stopped
 
@@ -1627,8 +1663,9 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 - Run analytic SELECTs in DuckDB with exactly InnoDB's results: filters,
   joins (inner, LEFT, RIGHT, semi and anti joins), subqueries (IN, EXISTS,
   scalar, correlated), derived tables, views, CTEs, UNION / INTERSECT /
-  EXCEPT, GROUP BY, HAVING, ORDER BY, LIMIT, the ranking window functions
-  (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE: 4.9), COUNT / SUM / AVG / MIN / MAX
+  EXCEPT, GROUP BY, HAVING, ORDER BY, LIMIT, window functions
+  (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, and COUNT /
+  SUM / AVG / MIN / MAX over a window with ROWS / RANGE frames: 4.9), COUNT / SUM / AVG / MIN / MAX
   (also DISTINCT), arithmetic and exact decimal division, CASE / IF /
   IFNULL / COALESCE / NULLIF, LIKE (every collation, MySQL's rules: 4.6), EXTRACT and date
   parts, DATE_ADD / DATE_SUB / INTERVAL arithmetic, DATEDIFF, TO_DAYS,
@@ -1655,8 +1692,8 @@ the table. To read while MySQL runs, query through MySQL, or copy the whole
 ### Cannot (in this version)
 
 - Write to DuckDB directly: all writes go to InnoDB.
-- Offload everything: aggregates over a window, LEAD / LAG, FIRST /
-  LAST / NTH_VALUE, UPPER / LOWER, CAST of strings,
+- Offload everything: LEAD / LAG, FIRST / LAST / NTH_VALUE, RANGE
+  frames with an INTERVAL, UPPER / LOWER, CAST of strings,
   DATE_FORMAT week codes (%U %u %V %v %X %x), SYSDATE(),
   UPPER / LOWER, functions on
   TIMESTAMP columns under a time zone with daylight saving, a grouped string in a join whose groups mix 'a' and

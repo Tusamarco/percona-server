@@ -85,9 +85,11 @@ bool same_class(Kind a, Kind b) { return kind_class(a) == kind_class(b); }
 // rollback in a regular statement). We translate the statement, not that
 // plan: a temporary column made from a table column keeps that column's
 // database, table and name (Field::new_field), and we find the column again
-// among the tables of this block and the enclosing ones. Ambiguous (the same
-// table twice in the query) or not a plain column: nullptr, and the query
-// is refused as before.
+// among the tables of this block and the enclosing ones. The same table
+// twice in the query: the one whose alias the Item_field still names (a
+// window function's argument, DWL#9 1b, keeps it), else ambiguous. Not
+// found, ambiguous or not a plain column: nullptr, and the query is refused
+// as before.
 Item_field *Generator::source_column(Item_field *f) {
   const Field *tf = f->field;
   if (tf == nullptr || tf->table == nullptr ||
@@ -95,6 +97,9 @@ Item_field *Generator::source_column(Item_field *f) {
       tf->orig_db_name == nullptr || tf->field_name == nullptr)
     return nullptr;
   Field *found = nullptr;
+  int found_n = 0;
+  Field *by_alias = nullptr;
+  int alias_n = 0;
   for (const Block *b = m_block; b != nullptr; b = b->parent) {
     for (const TABLE *t : b->tables) {
       const Table_ref *tr = t->pos_in_table_list;
@@ -106,13 +111,55 @@ Item_field *Generator::source_column(Item_field *f) {
         if (my_strcasecmp(system_charset_info, (*fp)->field_name,
                           tf->field_name) != 0)
           continue;
-        if (found != nullptr) return nullptr;  // the table twice: ambiguous
         found = *fp;
+        found_n++;
+        if (f->table_name != nullptr && tr->alias != nullptr &&
+            strcmp(tr->alias, f->table_name) == 0) {
+          by_alias = *fp;
+          alias_n++;
+        }
       }
     }
   }
+  if (found_n > 1) {
+    if (alias_n != 1) return nullptr;  // the table twice: ambiguous
+    found = by_alias;
+  }
   if (found == nullptr) return nullptr;
   return new (m_thd->mem_root) Item_field(found);
+}
+
+// A window function after GROUP BY reads the block's aggregates from the
+// server's temporary tables: the plan replaces an aggregate inside a window
+// function's arguments (SUM(SUM(x)) OVER ..., DWL#9 1b) with a column of
+// the window's table, named after the aggregate's result column (its alias,
+// or the text of the aggregate for a hidden one, e.g. `sum(t.x)`). We find
+// the aggregate again among the block's items by that name; two different
+// aggregates with the same name (an alias equal to another one's text):
+// nullptr, and the query is refused as before.
+Item_sum *Generator::grouped_aggregate(Item_field *f) {
+  const Field *tf = f->field;
+  if (tf == nullptr || tf->table == nullptr ||
+      tf->table->s->tmp_table == NO_TMP_TABLE || tf->field_name == nullptr ||
+      m_block->qb == nullptr || !m_block->qb->has_windows())
+    return nullptr;
+  std::string name = tf->field_name;
+  if (name.size() > 2 && name.front() == '`' && name.back() == '`')
+    name = name.substr(1, name.size() - 2);
+  Item_sum *found = nullptr;
+  for (Item *item : m_block->qb->fields) {
+    if (item->type() != Item::SUM_FUNC_ITEM) continue;
+    Item_sum *s = down_cast<Item_sum *>(item);
+    const Field *rf = s->get_result_field();
+    if (s->m_is_window_function || rf == nullptr) continue;
+    if (rf == tf) return s;
+    if (rf->field_name == nullptr ||
+        my_strcasecmp(system_charset_info, rf->field_name, name.c_str()) != 0)
+      continue;
+    if (found != nullptr && !found->eq(s)) return nullptr;
+    found = s;
+  }
+  return found;
 }
 
 // TPC-H Q21: EXISTS (... l2 ... l2.k = l1.k) AND NOT EXISTS (... l3 ...
@@ -209,6 +256,10 @@ bool Generator::expr(Item *item, std::string *out) {
         // column of this statement: that column.
         if (Item_field *src = source_column(f); src != nullptr)
           return expr(src, out);
+        // The result of an aggregate of this block, as a window function
+        // reads it after GROUP BY (SUM(SUM(x)) OVER ...): the aggregate.
+        if (Item_sum *agg = grouped_aggregate(f); agg != nullptr)
+          return aggregate(agg, out);
       }
       if (f->field == nullptr || owner == nullptr)
         return refuse(std::string("outer_or_other_table_column:") +

@@ -650,9 +650,10 @@ otherwise it runs on InnoDB:
   CROSS, LEFT, RIGHT), `IN (SELECT ...)`, `EXISTS`, `NOT EXISTS`, `NOT IN`
   on non-nullable columns, derived tables, views, `WITH` (not recursive),
   scalar subqueries the server turns into joins, and UNION, INTERSECT,
-  EXCEPT (DISTINCT or ALL, nested, with ORDER BY / LIMIT), the ranking
-  window functions (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST,
-  NTILE; DWL-09 1a). The columns of a
+  EXCEPT (DISTINCT or ALL, nested, with ORDER BY / LIMIT), window
+  functions (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE;
+  COUNT, SUM, AVG, MIN, MAX over a window with ROWS / RANGE frames; DWL-09
+  1a, 1b). The columns of a
   set operation must not mix kinds (number with string, TIMESTAMP with
   DATETIME: refused). On `_ci` and PAD SPACE strings UNION DISTINCT,
   INTERSECT and EXCEPT (DISTINCT and ALL) compare the collation keys, as
@@ -950,10 +951,36 @@ BY in an order SQL leaves undefined; MySQL and DuckDB may differ there,
 as two runs of either may. End the window's ORDER BY with a unique column
 when the numbers must be repeatable.
 
-Stays on InnoDB until the next steps (`window_function:<name>`):
-aggregates over a window (`SUM(x) OVER (...)`, step 1b), LEAD / LAG,
-FIRST_VALUE / LAST_VALUE / NTH_VALUE (1c). A JSON or spatial column in a
-window's PARTITION BY or ORDER BY: `json_or_geometry_in_window`.
+### Aggregates over a window (since DWL-09 step 1b, 2026-12-04)
+
+COUNT, SUM, AVG, MIN and MAX over a window are translated as without one,
+each aggregate call of the translation followed by the window: SUM of
+integers and DECIMAL exact, AVG of integers and DECIMAL MySQL's exact
+division (`sum(x) OVER w` divided by `count(x) OVER w`), FLOAT / DOUBLE
+under `duckdb_offload_float_aggregates` as for GROUP BY.
+
+- The frame is printed as MySQL resolved it: ROWS or RANGE, UNBOUNDED
+  PRECEDING / FOLLOWING, CURRENT ROW, `n PRECEDING / FOLLOWING` with a
+  constant or a parameter (`ROWS BETWEEN ? PRECEDING AND CURRENT ROW`);
+  RANGE with an offset needs one numeric ORDER BY item, as in MySQL (a
+  DECIMAL offset too). No frame written: the standard's default, the same
+  in DuckDB (with ORDER BY from the start of the partition to the current
+  row and its peers, without it the whole partition). An empty frame gives
+  NULL (COUNT 0).
+- After GROUP BY an aggregate of the groups goes inside the window
+  (`SUM(SUM(amount)) OVER (ORDER BY day)`, `AVG(SUM(x)) OVER ()`,
+  `MAX(COUNT(*)) OVER (...)`), also with joins. The server's plan hands
+  the window the aggregate as a column of its temporary table; the plugin
+  finds the aggregate again by that column's name.
+- MIN / MAX of a `_ci` or PAD SPACE string over a window: equal values
+  spelled differently tie; `duckdb_grouped_spelling = ANY` shows one of
+  them, `STRICT` refuses (`padded_min_max_in_window`).
+
+Stays on InnoDB until step 1c (`window_function:<name>`, `window_interval`):
+LEAD / LAG, FIRST_VALUE / LAST_VALUE / NTH_VALUE, RANGE frames with an
+INTERVAL. JSON_ARRAYAGG / JSON_OBJECTAGG over a window wait for the JSON
+functions (DWL-09 item 11). A JSON or spatial column in a window's
+PARTITION BY or ORDER BY: `json_or_geometry_in_window`.
 
 ### When MySQL uses DuckDB: changing the thresholds
 
@@ -1702,8 +1729,8 @@ such a CHAR value then misses them).
 - Offload covers the queries and constructs in section 6 (DWL#6 steps 6a
   to 6d, T1 to T3 step 3, weight strings, the types of section 6, the
   reviewed date, number and string functions); everything else runs on
-  InnoDB: window functions other than ranking (aggregates over a window,
-  LEAD / LAG, FIRST / LAST / NTH_VALUE), ROLLUP, UPPER / LOWER, STR_TO_DATE, functions on
+  InnoDB: LEAD / LAG, FIRST / LAST / NTH_VALUE, RANGE frames with an
+  INTERVAL, ROLLUP, UPPER / LOWER, STR_TO_DATE, functions on
   TIMESTAMP columns under a time zone with daylight saving, CAST of
   strings, GROUP_CONCAT, LIKE and string functions
   on non-binary collations, a grouped string in a join whose groups mix
